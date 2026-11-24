@@ -915,6 +915,24 @@ def test_a_buy_the_broker_rejects_is_not_counted(session):
     assert item(session, bot, "A").dip_reference == 110
 
 
+def test_a_live_bot_skips_a_symbol_its_account_never_buys_and_buys_the_next_fall(session):
+    """ET on Alpaca live, 2026-11-23: a partnership the account may not buy. The bot sent the buy anyway, got a 403 and
+    an email, and would have again at every check ET stayed in the zone. Now it sends nothing for it: the check says
+    why, no order, no email (only a warning or error event emails), and the slot and the money go to the next fall."""
+    bot = make_dip(session, broker="alpaca-live", max_positions=1)
+    broker = FakeBroker(now=T, prices=dict(QUOTES))
+    broker.held_by = {}
+    broker.blocked = {"A": "A is a partnership"}
+    both = bars(A=[110] * 5 + [103], B=[53] * 5 + [50])  # A fell 6.4%, B 5.7%: A comes first however they are ranked
+    d = check(session, bot, broker, df=both)
+    assert broker.sent == [("BUY", "B", 200)]
+    assert [o.symbol for o in session.scalars(select(Order).where(Order.bot_id == bot.id))] == ["B"]
+    line = next(x for x in d.steps if x.startswith("A: "))
+    assert line.endswith(": not bought: A is a partnership")
+    assert not session.scalars(select(Event).where(Event.bot_id == bot.id, Event.level != "info")).all()
+    assert item(session, bot, "A").status == "watching"  # still followed: the account may be enabled one day
+
+
 # One bot sells A at +2% while the other, with other rules, buys it on the turn up: the same scheduler tick. 15-minute
 # closes from 9:45 New York (index = close time): A peaked at 125 at 10:15, fell to 103 by 11:00, is back at 106 at 11:15
 TURN = bars(A=[110, 110, 125, 110, 110, 103, 106, 106, 106], B=[50] * 9)

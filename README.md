@@ -120,6 +120,8 @@ once a day before the close) it:
    **Fractional shares** (`fractional`, off by default): buys fractions of a share (to a millionth, $1 or more,
    like Alpaca's fractional orders), so a slot smaller than one share's price still buys. The bot asks Alpaca whether
    a symbol can be split and buys whole shares of one it can't; the backtest assumes every symbol can.
+   **Partnerships on Alpaca live**: a live bot skips a symbol its account can't buy (see "Brokers" below: ET, for
+   one). The check's line says why, no order goes out, so there is no rejection email, and the slot goes to the next fall.
    **News on**: decision-service's `GET /news/sentiment` reads the headlines first; bearish news blocks that symbol
    for the rest of the day. **Trend filter**: only symbols whose 50-day average is above the 200-day one.
    **Wait for the turn** (`rebound`, on by default, x1 = `rebound_pct` 1%): a fall into the buy zone isn't bought
@@ -334,6 +336,13 @@ Brokers (choose per bot):
 | `paper` | Built-in simulator: live Yahoo prices, simulated fills with the backtest's slippage/fee model | none |
 | `alpaca-paper` | Alpaca paper account: real order routing, fake money | `ALPACA_PAPER_KEY_ID` / `ALPACA_PAPER_SECRET_KEY` in `trading-service/.env` |
 | `alpaca-live` | **Real money** | `ALLOW_LIVE_TRADING=true` **and** `ALPACA_LIVE_*` keys, plus a confirmation tick per bot |
+
+Alpaca live doesn't let the account buy a publicly traded partnership (PTP) without a "qualified notice", such as ET
+(Energy Transfer): when a non-US holder sells one, 10% of the whole amount can be withheld for US tax. Sent, such a buy
+comes back `403 account not enabled for PTP no-exception order entry`. The asset says so beforehand (its `attributes`
+hold `ptp_no_exception`, read once a day), so no live bot sends one (`Broker.buy_blocked`). A dip bot skips the symbol;
+any other buy is saved as rejected with the reason, with no email. Alpaca paper fills these buys, and the backtests
+count them: a tested setup with such a symbol does a little differently live.
 
 Adding Interactive Brokers later = one new class implementing `trading-service/app/brokers/base.py`.
 

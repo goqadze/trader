@@ -68,6 +68,39 @@ def test_buy_is_capped_by_the_real_accounts_buying_power(session):
     assert broker.submitted == [("BUY", 10)]
 
 
+def test_a_buy_the_account_never_takes_is_not_sent_and_emails_nobody(session, monkeypatch):
+    """ET on Alpaca live (2026-11-23): a partnership the account may not buy. Sent, it came back 403 and emailed a
+    problem; now it isn't sent, its order says why, and the event is routine (no email). A sale still goes out."""
+    from dataclasses import replace
+
+    from app import notify, trader
+    from app.config import settings
+    from app.models import Notification
+
+    monkeypatch.setattr(notify, "settings", replace(settings, smtp_host="smtp.test", smtp_username="bot@test.dev"))
+    notify.save(session, {"enabled": True, "recipients": ["me@test.dev"], "categories": ["trades", "risk", "problems"]}, T)
+    bot = make_bot(session, symbol="ET", broker="alpaca-live")
+    broker = FakeBroker(now=T)
+    broker.held_by = {}
+    broker.blocked = {"ET": "ET is a partnership"}
+    evaluate(session, bot, broker, T, "scheduled", signal("BUY"))
+    assert broker.submitted == [] and bot.shares == 0 and bot.cash == 10_000
+    [order] = _orders(session, bot)
+    assert (order.side, order.status, order.error) == ("BUY", "rejected", "ET is a partnership")
+    events = list(session.scalars(select(Event).where(Event.bot_id == bot.id, Event.kind == "order")))
+    assert [e.level for e in events] == ["info"] and "not sent: ET is a partnership" in events[0].message
+    assert session.scalars(select(Notification)).all() == []
+    paper = make_bot(session, symbol="ET")  # the simulator: no real account, nothing asked
+    evaluate(session, paper, broker, T, "scheduled", signal("BUY"))
+    assert broker.submitted == [("BUY", 100)] and broker.blocked_asks == ["ET"]
+    broker.held_by = {"ET": 5}
+    assert trader._refusal(session, bot, broker, "SELL", 1, "ET") is None  # a sale goes out: only a buy is asked about
+    assert broker.blocked_asks == ["ET"]
+    other, broker.submit_mode = make_bot(session, symbol="KMI", broker="alpaca-live"), "reject"
+    evaluate(session, other, broker, T, "scheduled", signal("BUY"))  # what a buy sent and rejected does: an email
+    assert [n.bot_id for n in session.scalars(select(Notification).where(Notification.category == "problems"))] == [other.id]
+
+
 def test_stale_quote_blocks_the_buy(session):
     bot = make_bot(session)
     broker = FakeBroker(now=T, quote_at=T - timedelta(hours=2))

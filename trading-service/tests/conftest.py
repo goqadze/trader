@@ -89,6 +89,8 @@ class FakeBroker(Broker):
         self.held: int | None = None
         self.held_by: dict[str, int] | None = None  # a real account's positions per symbol (rotation bots)
         self.whole_only: set[str] = set()  # symbols it can't split into fractions of a share
+        self.blocked: dict[str, str] = {}  # symbol -> why the account never takes a buy of it (buy_blocked)
+        self.blocked_asks: list[str] = []
         self.round_held: dict[str, float] | None = None  # what a cached position read answers (else the same as held)
         self.position_asks: list[tuple[str, bool]] = []  # (symbol, cached)
         self.lookups: list[tuple[str, bool]] = []  # (client_order_id, cached)
@@ -98,6 +100,10 @@ class FakeBroker(Broker):
 
     def fractionable(self, symbol):
         return symbol not in self.whole_only
+
+    def buy_blocked(self, symbol):
+        self.blocked_asks.append(symbol)
+        return self.blocked.get(symbol)
 
     def submit(self, symbol, side, qty, client_order_id, notional=None):
         self.submitted.append((side, qty))

@@ -614,6 +614,10 @@ out.label  # a typed object, not free text</code></pre>
       <dt>Symbols</dt><dd>App/Alpaca <code>BRK.B</code> ↔ Yahoo <code>BRK-B</code>; app/Yahoo <code>BTC-USD</code> ↔
         Alpaca <code>BTC/USD</code>; <code>ES</code> in a backtest is the S&amp;P future, on Alpaca it's a utility's stock;
         <code>GOLD</code> is a company, gold is <code>GLD</code>.</dd>
+      <dt>Partnerships</dt><dd>Alpaca live refuses buys of a partnership without a qualified notice (the asset's
+        <code>attributes</code> hold <code>ptp_no_exception</code>, e.g. <code>ET</code>): a non-US holder's sale can
+        lose 10% to US withholding. Live bots don't send them (<code>Broker.buy_blocked</code>); Alpaca paper and the
+        backtests still buy them.</dd>
       <dt>Speed</dt><dd>Technical-only decisions take ~10 ms (≈3.5 s per backtest-year); with news a decision takes
         seconds (fetch + embed + LLM), so screen with news off and re-check the finalists with news on.</dd>
       <dt>Git</dt><dd>Never <code>git stash</code> in the main checkout: the hot-reloading containers would run the stashed

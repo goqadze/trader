@@ -602,6 +602,9 @@ def check(session: Session, bot: Bot, broker: Broker, now: datetime, kind: str, 
         if free <= 0:
             notes[s] = f"all {bot.max_positions} slots in use"
             continue
+        if why := broker.buy_blocked(s):  # e.g. a partnership on Alpaca live: no order, so no rejection email each check
+            notes[s] = f"not bought: {why}"
+            continue
         if bot.trend_filter:
             if trend is None:
                 try:

@@ -129,6 +129,37 @@ def test_fractionable_asks_the_asset_once_a_day_on_the_paper_account(monkeypatch
     assert "MSFT" not in alpaca._assets  # a failed ask leaves nothing behind
 
 
+def test_the_live_account_never_buys_a_partnership_alpaca_blocks(monkeypatch):
+    """ET, 2026-11-23: Alpaca live answered a buy with 403 "account not enabled for PTP no-exception order entry". The
+    asset says so beforehand: its attributes hold "ptp_no_exception" (a partnership with a "qualified notice" says
+    "ptp_with_exception" and may be bought). Read once a day; the paper account fills them, so it never asks."""
+    import datetime as dt
+
+    import app.brokers.alpaca as alpaca
+
+    seen = []
+    monkeypatch.setattr(alpaca, "_today", lambda: dt.date(2025, 6, 2))
+    attributes = {"ET": ["ptp_no_exception"], "EPD": ["ptp_with_exception", "has_options"], "KMI": ["has_options"], "AAPL": []}
+
+    def handler(req):
+        symbol = req.url.path.rsplit("/", 1)[1]
+        seen.append(symbol)
+        if symbol == "OOPS":
+            return httpx.Response(500, text="oops")
+        return httpx.Response(200, json={"symbol": symbol, "fractionable": True, "attributes": attributes[symbol]}
+                              if symbol != "AAPL" else {"symbol": symbol, "fractionable": True})  # no attributes at all
+
+    live, paper = _broker(handler, live=True), _broker(handler)
+    assert paper.buy_blocked("ET") is None and seen == []
+    assert live.buy_blocked("ET") == ("ET is a publicly traded partnership (PTP) that Alpaca doesn't let this account "
+                                      "buy: when a non-US holder sells one, 10% of the whole amount can be withheld for "
+                                      "US tax")
+    assert [live.buy_blocked(s) for s in ("EPD", "KMI", "AAPL")] == [None, None, None]
+    assert live.buy_blocked("ET") and seen == ["ET", "EPD", "KMI", "AAPL"]  # the rest of the day: from memory
+    assert live.fractionable("ET") and seen[-1] == "ET"  # fractions: still asked fresh on the live account
+    assert live.buy_blocked("OOPS") is None  # can't tell: the order goes out, and Alpaca's own answer counts
+
+
 def test_bots_asking_about_one_symbol_at_once_make_one_request():
     """The scheduler's threads: several bots buy the same dip at the same moment. The first one asks Alpaca, the
     others wait for its answer; a bot asking about another symbol meanwhile doesn't wait (2026-10-19: CAT was asked

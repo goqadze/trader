@@ -152,12 +152,16 @@ def _finished_at_broker(broker: Broker, order: Order) -> bool:
 
 def _refusal(session: Session, bot: Bot, broker: Broker, side: str, qty: float, symbol: str) -> tuple[str, bool] | None:
     """On a real account several bots share, why an order mustn't go out, and whether that pauses the bot; else None.
+    - A buy the account never takes (Broker.buy_blocked: a partnership on Alpaca live). Not sent, so no rejection
+      email; a dip bot skips the symbol before this (dip.check).
     - Another bot's order on the other side of the symbol is still working: the broker would reject this one. Not sent;
       the bot tries again at its next check (its order normally fills within seconds).
     - A sale bigger than what the account holds beyond the other bots' shares (by their records): it would sell
       theirs, or sell short. This bot's records are off: paused, like the account check does."""
     if bot.broker not in SHARED_ACCOUNT_BROKERS:
         return None
+    if side == "BUY" and (blocked := broker.buy_blocked(symbol)):
+        return blocked, False
     if (other := _crossing(session, bot, broker, side, symbol)) is not None:
         what = "stop-loss order" if other.order_type == "stop" else other.side
         return (f"bot #{other.bot_id}'s {what} of {symbol} is still working at the broker, which rejects an order on "
@@ -238,7 +242,8 @@ def submit_order(session: Session, bot: Bot, broker: Broker, side: str, qty: flo
     `notional`: a BUY of a fraction of a share goes out as that many dollars where the broker takes those
     (supports_notional), so a fill above the quote buys fewer shares instead of spending more than the bot has; `qty`
     stays the estimate. Elsewhere `qty` goes out as before:
-    0. on a real account other bots trade on too, refuse what would cross them (_refusal: saved as rejected);
+    0. on a real account other bots trade on too, refuse what would cross them or what it never takes (_refusal: saved
+       as rejected);
     1. save the order as "new" and COMMIT, before the broker hears about it;
     2. send it with our client_order_id;
     3. book whatever the broker answered.

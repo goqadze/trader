@@ -14,7 +14,8 @@ that account: an asset's "fractionable" is read once a day, a pass reads the acc
 off what the bots may spend, a scheduled dip check's orders don't wait for their fills (the next pass books them, from
 one read of the account's recent orders), and its trading requests wait for the next minute below PAPER_KEEP_FREE.
 A buy then costs about one request instead of four, and doesn't hold the account for a second. The live account keeps
-its fresh reads and waits for its fills: a few orders a day.
+its fresh reads and waits for its fills: a few orders a day. It doesn't send a buy Alpaca blocks on it (buy_blocked:
+partnerships, PTP_NO_EXCEPTION).
 """
 
 import contextvars
@@ -100,7 +101,15 @@ def reset_rate_state() -> None:
     _assets.clear()
 
 
-_assets: dict[str, tuple[date, bool]] = {}  # the paper account: symbol -> (the New York day it was read, fractionable?)
+# The asset attribute of a publicly traded partnership (PTP) without a qualified notice, such as ET (Energy Transfer).
+# When a non-US holder sells one, 10% of the whole amount can be withheld for US tax, so Alpaca blocks buying them unless
+# the account is enabled for it: 403 "account not enabled for PTP no-exception order entry" (the live account,
+# 2026-11-23). The paper account fills them anyway (ET 10 times by then), so only the live bots skip them.
+PTP_NO_EXCEPTION = "ptp_no_exception"
+
+# What Alpaca said about a symbol, the same for both accounts: symbol -> (the New York day it was read, fractionable?,
+# its attributes). The paper account's fractionable and the live account's buy_blocked come from it all day.
+_assets: dict[str, tuple[date, bool, frozenset[str]]] = {}
 _asset_locks: dict[str, threading.Lock] = {}  # one per symbol: bots buying it at the same moment wait for one answer
 _asset_locks_guard = threading.Lock()
 
@@ -595,23 +604,40 @@ class AlpacaBroker(Broker):
 
     def fractionable(self, symbol: str) -> bool:
         """Asked once a day per symbol on the paper account (a stale yes only gets a dollar order rejected); every time
-        on the live one. Several bots buying one dip at the same moment (the scheduler's threads) wait for the first
-        one's answer instead of each asking; bots asking about other symbols don't wait."""
-        if self.live:
-            return self._asset_fractionable(symbol)
-        today = _today()
-        with _asset_lock(symbol):
-            if (kept := _assets.get(symbol)) is not None and kept[0] == today:
-                return kept[1]
-            split = self._asset_fractionable(symbol)
-            _assets[symbol] = (today, split)
-            return split
+        on the live one."""
+        return (self._read_asset(symbol) if self.live else self._asset(symbol))[1]
 
-    def _asset_fractionable(self, symbol: str) -> bool:
+    def buy_blocked(self, symbol: str) -> str | None:
+        """The live account: a PTP without a qualified notice (see PTP_NO_EXCEPTION), from the asset read once a day (at
+        most one request more per symbol a day). The paper account takes any buy."""
+        if not self.live:
+            return None
+        try:
+            attributes = self._asset(symbol)[2]
+        except BrokerError:
+            return None  # can't tell now: the order goes out, and Alpaca's answer counts
+        if PTP_NO_EXCEPTION not in attributes:
+            return None
+        return (f"{symbol} is a publicly traded partnership (PTP) that Alpaca doesn't let this account buy: when a "
+                "non-US holder sells one, 10% of the whole amount can be withheld for US tax")
+
+    def _asset(self, symbol: str) -> tuple[date, bool, frozenset[str]]:
+        """Today's answer about the asset, asked once a day. Several bots buying one dip at the same moment (the
+        scheduler's threads) wait for the first one's answer instead of each asking; bots asking about other symbols
+        don't wait."""
+        with _asset_lock(symbol):
+            if (kept := _assets.get(symbol)) is not None and kept[0] == _today():
+                return kept
+            return self._read_asset(symbol)
+
+    def _read_asset(self, symbol: str) -> tuple[date, bool, frozenset[str]]:
         r = self._get(self._api, f"/v2/assets/{symbol}")
         if r.status_code != 200:
             raise BrokerError(f"Alpaca asset {symbol}: {r.status_code} {r.text[:200]}")
-        return bool(r.json().get("fractionable"))
+        a = r.json()
+        kept = (_today(), bool(a.get("fractionable")), frozenset(a.get("attributes") or ()))
+        _assets[symbol] = kept  # the newest answer, for both accounts
+        return kept
 
     @staticmethod
     def _parse(o: dict) -> BrokerOrder:

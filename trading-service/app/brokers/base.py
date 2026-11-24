@@ -76,6 +76,12 @@ class Broker(ABC):
         """Can this symbol be bought in fractions of a share? The simulator splits anything."""
         return True
 
+    def buy_blocked(self, symbol: str) -> str | None:
+        """Why this account won't take a buy of `symbol` at all, whatever its size or time (an order would only come
+        back rejected, so none is sent); None = it may. Never raises: when it can't tell, the order goes out and the
+        broker's own answer counts. The simulator buys anything."""
+        return None
+
     def submit_stop(self, symbol: str, qty: int, stop_price: float, client_order_id: str) -> BrokerOrder:
         """Rest a good-till-canceled SELL stop order: it becomes a market sell once the price trades at or
         below stop_price. Normally returns 'submitted' (resting). Only for brokers with supports_stop_orders."""
