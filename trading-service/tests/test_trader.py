@@ -1,6 +1,6 @@
 """The money logic: entries, exits, accounting, safety checks, and order-state recovery."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -335,3 +335,36 @@ def test_an_account_read_from_earlier_in_the_pass_is_asked_again_before_pausing(
     assert broker.position_asks == [("AAPL", True), ("AAPL", False)]
     broker.held, broker.position_asks = 40, []  # really 40: paused
     assert reconcile(session, bot, broker, T) is False and bot.status == "paused"
+
+
+# --- A paper "day" order that expires unfilled at the close is routine, not a problem -------------------------
+
+def _canceled_market_buy(session, broker_name, sent, seen):
+    """Book a market BUY sent at `sent` that the broker reports canceled, unfilled, at `seen`; return its event."""
+    from app.brokers import BrokerOrder
+    from app.models import Event, Order
+    from app.trader import apply_broker_state
+    bot = make_bot(session, broker=broker_name)
+    order = Order(bot_id=bot.id, side="BUY", symbol="SLV", order_type="market", qty=1.0, notional=100.0,
+                  reason="dip", status="submitted", client_order_id=f"t-{bot.id}", created_at=sent)
+    session.add(order)
+    session.commit()
+    apply_broker_state(session, bot, order, BrokerOrder(status="canceled"), seen)
+    session.commit()
+    return session.query(Event).filter_by(bot_id=bot.id).order_by(Event.id.desc()).first()
+
+
+HALF_DAY_SENT = datetime(2026, 11, 27, 14, 45, tzinfo=timezone.utc)   # 09:45 New York, the day after Thanksgiving
+HALF_DAY_CLOSE = datetime(2026, 11, 27, 18, 5, tzinfo=timezone.utc)   # 13:05 New York, after its 13:00 close
+
+
+def test_a_paper_order_expired_at_the_close_is_info(session):
+    assert _canceled_market_buy(session, "alpaca-paper", HALF_DAY_SENT, HALF_DAY_CLOSE).level == "info"
+
+
+def test_a_paper_order_canceled_during_the_day_still_warns(session):
+    assert _canceled_market_buy(session, "alpaca-paper", HALF_DAY_SENT, HALF_DAY_SENT + timedelta(hours=1)).level == "warning"
+
+
+def test_a_live_order_expired_at_the_close_still_warns(session):
+    assert _canceled_market_buy(session, "alpaca-live", HALF_DAY_SENT, HALF_DAY_CLOSE).level == "warning"

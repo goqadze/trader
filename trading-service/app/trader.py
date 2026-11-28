@@ -22,7 +22,7 @@ import logging
 import math
 import threading
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -31,7 +31,7 @@ from . import notify
 from .brokers import SHARED_ACCOUNT_BROKERS, Broker, BrokerError, BrokerOrder, Quote
 from .config import settings
 from .decision_client import SignalError, get_signal
-from .market import NY, ny_date
+from .market import NY, ny_date, session_bounds
 from .models import DIP, HOLDINGS_STRATEGIES, OPEN_ORDER_STATUSES, ROTATION, Bot, Decision, EquitySnapshot, Event, Holding, MoneyMove, Order
 from .shares import fmt_qty, same_qty, tidy
 
@@ -304,7 +304,7 @@ def apply_broker_state(session: Session, bot: Bot, order: Order, bo: BrokerOrder
         order.status = bo.status if bo.status in ("rejected", "canceled") else "canceled"
         order.error = bo.error
         # Canceling a stop order is routine (it happens before every other sell); anything else deserves a look
-        routine = order.order_type == "stop" and order.status == "canceled"
+        routine = (order.order_type == "stop" and order.status == "canceled") or _paper_order_expired_at_close(bot, order, now)
         log_event(session, bot.id, "order", f"{_label(order, bot)} {order.status}" + (f": {bo.error}" if bo.error else ""),
                   "info" if routine else "warning", now)
         return
@@ -324,6 +324,21 @@ def apply_broker_state(session: Session, bot: Bot, order: Order, bo: BrokerOrder
               f"{order.side} {fmt_qty(order.filled_qty)} {order.symbol or bot.symbol} @ ${order.avg_price:.2f} ({order.reason}{how})"
               + (f", P&L ${order.pnl:+.2f}" if order.pnl is not None else ""), now=now)
     notify.trade(session, bot, order, now)
+
+
+def _paper_order_expired_at_close(bot: Bot, order: Order, now: datetime) -> bool:
+    """A paper market order the broker canceled at or after the close of the day it was sent: a "day" order that
+    expired unfilled. Alpaca's paper simulator sometimes leaves orders unfilled for hours (e.g. on the half day after
+    Thanksgiving); nothing was traded and the bot decides again next day, so this isn't a problem worth an email.
+    Real-money orders still warn: there an unfilled order is worth a look."""
+    if bot.broker == "alpaca-live" or order.order_type != "market" or order.status != "canceled":
+        return False
+    sent = order.created_at or now
+    if sent.tzinfo is None:
+        sent = sent.replace(tzinfo=timezone.utc)
+    bounds = session_bounds(ny_date(sent))
+    close = bounds[1] if bounds else sent  # sent on a closed day: expires at the next close, anything later counts
+    return now >= close
 
 
 def _label(order: Order, bot: Bot) -> str:
