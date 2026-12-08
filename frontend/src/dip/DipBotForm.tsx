@@ -1,4 +1,4 @@
-import { Alert, Checkbox, Col, Divider, Form, Input, InputNumber, Modal, Row, Select, Tooltip, Typography } from "antd";
+import { Alert, Checkbox, Col, Divider, Form, Input, InputNumber, Modal, Row, Select, Switch, Tooltip, Typography } from "antd";
 import { useEffect, useRef, useState } from "react";
 import UniverseField from "../rotation/UniverseField";
 import { FromSetupNote } from "../trading/setup";
@@ -14,6 +14,8 @@ interface FormValues extends RulesForm {
   name?: string;
   broker: string;
   confirm_live?: boolean;
+  extended_hours?: boolean;
+  confirm_extended_hours?: boolean;
   allocated_cash: number;
   symbols: string[];
   fee_pct: number;
@@ -26,6 +28,7 @@ export type DipBotInitial = Partial<DipBotCreate>;
 const DEFAULTS: DipBotCreate = {
   ...DEFAULT_RULES,
   broker: "paper",
+  extended_hours: false,
   allocated_cash: 10_000,
   symbols: [],
   fee_pct: 0,
@@ -43,6 +46,7 @@ function toForm(v: DipBotInitial): FormValues {
 function fromForm(v: FormValues): DipBotCreate {
   const out: DipBotCreate = {
     ...fromRulesForm(v), name: v.name?.trim() || undefined, broker: v.broker, confirm_live: !!v.confirm_live,
+    extended_hours: !!v.extended_hours, confirm_extended_hours: !!v.confirm_extended_hours,
     allocated_cash: v.allocated_cash, symbols: v.symbols, fee_pct: 0, slippage_pct: 0, max_drawdown_pct: 0,
   };
   for (const f of COSTS) out[f] = +((v[f] ?? 0) / 100).toFixed(6);
@@ -68,6 +72,9 @@ export default function DipBotForm({ open, initial, fromSetup, onUnlink, onLink,
   const [error, setError] = useState<string | null>(null);
   const broker = Form.useWatch("broker", form);
   const isLive = brokers.find((b) => b.name === broker)?.live ?? false;
+  // Trading outside regular hours: only on a broker that offers it (Alpaca), and a real-money one asks for its own yes
+  const canExtend = brokers.find((b) => b.name === broker)?.extended_hours ?? false;
+  const extended = Form.useWatch("extended_hours", form) && canExtend;
 
   // Load values only when the modal opens (see BotForm)
   const initialRef = useRef(initial);
@@ -85,7 +92,8 @@ export default function DipBotForm({ open, initial, fromSetup, onUnlink, onLink,
     setSaving(true);
     setError(null);
     try {
-      await onSubmit(fromForm(values));
+      // A switch left on before picking a broker without it is not sent (the field is hidden, its value kept)
+      await onSubmit(fromForm({ ...values, extended_hours: canExtend && !!values.extended_hours }));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -146,6 +154,21 @@ export default function DipBotForm({ open, initial, fromSetup, onUnlink, onLink,
 
         <Divider orientation="left" plain>Rules</Divider>
         <RulesFields forBot />
+        {canExtend && (
+          <Form.Item
+            name="extended_hours"
+            label="Trade 23/5 (outside regular hours)"
+            valuePropName="checked"
+            tooltip="Pre-market 04:00-09:30, after-hours 16:00-20:00 and overnight 20:00-04:00 New York time, Sunday evening to Friday evening"
+            extra={extended
+              ? "Also checks pre-market, after-hours and overnight: sells at the target or stop and buys new dips with limit orders " +
+                "(1% past the price overnight, 2% before the open and after the close, where Alpaca's free prices are 15 minutes late). " +
+                "A limit not filled in 5 minutes is cancelled. Time exits and top-ups wait for regular hours."
+              : "Off: checks in regular hours only (9:30-16:00 New York time)"}
+          >
+            <Switch />
+          </Form.Item>
+        )}
 
         <Divider orientation="left" plain>Safety &amp; costs</Divider>
         <Row gutter={12}>
@@ -183,6 +206,11 @@ export default function DipBotForm({ open, initial, fromSetup, onUnlink, onLink,
             <Form.Item name="confirm_live" valuePropName="checked" rules={[{ validator: (_, v) => (v ? Promise.resolve() : Promise.reject(new Error("Required for a real-money bot"))) }]}>
               <Checkbox>I understand this bot places real orders with real money</Checkbox>
             </Form.Item>
+            {extended && (
+              <Form.Item name="confirm_extended_hours" valuePropName="checked" rules={[{ validator: (_, v) => (v ? Promise.resolve() : Promise.reject(new Error("Required to trade real money outside regular hours"))) }]}>
+                <Checkbox>I understand it also trades real money pre-market, after-hours and overnight, when prices are thinner and can jump</Checkbox>
+              </Form.Item>
+            )}
           </>
         )}
         {error && <Alert type="error" showIcon message={error} style={{ marginTop: 12 }} />}

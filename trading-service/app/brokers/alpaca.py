@@ -16,6 +16,12 @@ one read of the account's recent orders), and its trading requests wait for the 
 A buy then costs about one request instead of four, and doesn't hold the account for a second. The live account keeps
 its fresh reads and waits for its fills: a few orders a day. It doesn't send a buy Alpaca blocks on it (buy_blocked:
 partnerships, PTP_NO_EXCEPTION).
+
+Outside regular hours (dip bots with extended_hours, inside extended_hours()): orders are limit orders marked
+extended_hours, and prices come from another feed (FEEDS): the free overnight feed from 20:00 to 04:00 New York (a
+real-time "indicative" bid/ask), and before the open and after the close the free plan's SIP prices 15 minutes late
+(delayed_sip; the IEX feed has no quotes then). Only a bid/ask at most MAX_QUOTE_SPREAD wide counts as a price there:
+a thinly traded symbol's overnight book can be 10% wide or more (REMX, KFY on 2026-12-08), and its last trade hours old.
 """
 
 import contextvars
@@ -37,6 +43,13 @@ DATA_URL = "https://data.alpaca.markets"
 BARS_MAX_PAGES = 400  # of about 1,000 bars
 RATE_KEEP_FREE = 60  # of Alpaca's 200 requests a minute, left for the bots' quotes and orders while reading bars
 MAX_QUOTE_SPREAD = 0.01  # a bid/ask wider than 1% of its midpoint isn't a price to trade on (UGA's is usually ~0.3%)
+# The snapshot feed of each part of the day (market.hours_at): None = regular hours. "delayed_sip" is every exchange 15
+# minutes late (the free plan may not read the last 15 minutes of "sip"); "overnight" is the free overnight feed
+FEEDS = {None: "iex", "pre": "delayed_sip", "after": "delayed_sip", "overnight": "overnight"}
+DELAYED_MINUTES = 15  # how late "delayed_sip" is
+OVERNIGHT_TRADABLE = "overnight_tradable"  # asset attributes: may trade 20:00-04:00 ...
+OVERNIGHT_HALTED = "overnight_halted"  # ... unless halted there for now
+FRACTIONAL_EXTENDED = "fractional_eh_enabled"  # fractions of a share outside regular hours
 RETRIES_429 = 2  # a request Alpaca refused for the rate goes again this many times, each once its minute starts over
 DATA_KEEP_FOR_LIVE = 40  # of the market data's 200 a minute (shared with the live keys): the paper keys wait below this
 MAX_RATE_WAIT = 60.0  # seconds; Alpaca's budgets start over every minute
@@ -138,6 +151,26 @@ def scheduled() -> Iterator[None]:
         _scheduled.reset(token)
 
 
+_hours: contextvars.ContextVar[str | None] = contextvars.ContextVar("alpaca_hours", default=None)
+
+
+@contextmanager
+def extended_hours(part: str | None) -> Iterator[None]:
+    """Inside (the scheduler's pass of one dip bot outside regular hours): prices come from that part of the day's feed
+    (FEEDS: "pre", "after" or "overnight"; None = regular hours, nothing changes), as a bid/ask midpoint only, and
+    fractionable() also asks whether Alpaca splits the symbol outside regular hours."""
+    token = _hours.set(part)
+    try:
+        yield
+    finally:
+        _hours.reset(token)
+
+
+def feed() -> str:
+    """The snapshot feed of the moment: IEX in regular hours, else the one extended_hours() set."""
+    return FEEDS[_hours.get()]
+
+
 class _Round:
     """One scheduler pass (scheduler.tick): every bot on Alpaca reads its holdings' prices and checks the account's
     positions every few minutes. One request per bot and symbol would be ~8 a bot (38 bots: ~260 at once, over the 200 a
@@ -153,7 +186,8 @@ class _Round:
     def __init__(self, symbols: Iterable[str], orders_since: datetime | None = None) -> None:
         self.symbols = sorted(set(symbols))
         self.orders_since = orders_since
-        self._prices: dict[str, tuple[float, Quote | None, bool]] = {}  # symbol -> (read at, its price, in the answer?)
+        # (feed, symbol) -> (read at, its price, in the answer?): an extended-hours pass reads its own feed
+        self._prices: dict[tuple[str, str], tuple[float, Quote | None, bool]] = {}
         self._positions: dict[bool, tuple[float, dict[str, float]]] = {}  # live? -> (read at, shares per symbol)
         self._spendable: tuple[float, float] | None = None  # the paper account: (read at, what the bots may still spend)
         self._orders: tuple[float, dict[str, BrokerOrder]] | None = None  # the paper account: (read at, by our order id)
@@ -169,10 +203,12 @@ class _Round:
     def quote(self, broker: "AlpacaBroker", symbol: str) -> Quote:
         if not broker.live:  # a paper bot waits for room before the lock: a live bot asking meanwhile reads for both
             _make_room("data", DATA_KEEP_FOR_LIVE)
+        source = feed()
         with self._prices_lock:
-            kept = self._prices.get(symbol)
+            kept = self._prices.get((source, symbol))
             if kept is None or not self._fresh(kept[0]):
-                stale = [s for s in self.symbols if s != symbol and not (s in self._prices and self._fresh(self._prices[s][0]))]
+                stale = [s for s in self.symbols if s != symbol and not ((source, s) in self._prices
+                                                                       and self._fresh(self._prices[(source, s)][0]))]
                 need = [symbol, *stale]
                 for i in range(0, len(need), SNAPSHOT_CHUNK):
                     chunk = need[i:i + SNAPSHOT_CHUNK]
@@ -184,12 +220,11 @@ class _Round:
                         break  # the others are read when asked
                     at = time.monotonic()
                     for s in chunk:
-                        self._prices[s] = (at, _snapshot_price(snaps.get(s) or {}), s in snaps)
-                kept = self._prices[symbol]
+                        self._prices[(source, s)] = (at, _snapshot_price(snaps.get(s) or {}), s in snaps)
+                kept = self._prices[(source, symbol)]
         _, price, found = kept
         if price is None:
-            raise BrokerError(f"Alpaca quote {symbol}: no IEX trade and no usable bid/ask" if found
-                              else f"Alpaca quote {symbol}: no snapshot (not a symbol Alpaca has?)")
+            raise BrokerError(_no_price(symbol) if found else f"Alpaca quote {symbol}: no snapshot (not a symbol Alpaca has?)")
         return price
 
     def position(self, broker: "AlpacaBroker", symbol: str) -> float:
@@ -213,8 +248,8 @@ class _Round:
                 self.orders_since, self._orders = orders_since, None
 
     def price_of(self, symbol: str) -> float | None:
-        """The pass's price of `symbol`, if it read one."""
-        kept = self._prices.get(symbol)
+        """The pass's price of `symbol` on the feed of the moment, if it read one."""
+        kept = self._prices.get((feed(), symbol))
         return kept[1].price if kept and kept[1] is not None else None
 
     def spendable(self, broker: "AlpacaBroker") -> float:
@@ -288,21 +323,38 @@ def _qty(qty: float) -> str:
 
 def _snapshot_price(snap: dict) -> Quote | None:
     """A snapshot's price (see AlpacaBroker.quote): the latest trade, or the bid/ask midpoint once that is
-    MAX_QUOTE_AGE_MINUTES newer than the trade. None: no trade and no usable bid/ask."""
+    MAX_QUOTE_AGE_MINUTES newer than the trade. None: no trade and no usable bid/ask. Outside regular hours
+    (extended_hours) only the midpoint: the overnight feed's trades are 15 minutes late, and a thin symbol's last trade
+    there can be hours old and far from its book."""
     t, q = snap.get("latestTrade") or {}, snap.get("latestQuote") or {}
     trade = Quote(price=float(t["p"]), at=to_utc(t["t"])) if t.get("p") else None
     bid, ask = float(q.get("bp") or 0), float(q.get("ap") or 0)
     mid = None
     if bid > 0 and ask >= bid and (ask - bid) / ((ask + bid) / 2) <= MAX_QUOTE_SPREAD:
         mid = Quote(price=round((bid + ask) / 2, 4), at=to_utc(q["t"]))
+    if _hours.get() is not None:
+        return mid
     if mid and (trade is None or mid.at - trade.at > timedelta(minutes=settings.max_quote_age_minutes)):
         return mid
     return trade
 
 
+def _no_price(symbol: str) -> str:
+    if (part := _hours.get()) is not None:
+        return (f"Alpaca quote {symbol}: no bid/ask within {MAX_QUOTE_SPREAD:.0%} of each other on the {FEEDS[part]} feed "
+                f"({part}): not a price to trade on outside regular hours")
+    return f"Alpaca quote {symbol}: no IEX trade and no usable bid/ask"
+
+
+def _price(p: float) -> str:
+    """A limit or stop price in Alpaca's increments: cents from $1, else hundredths of a cent."""
+    return f"{p:.2f}" if p >= 1 else f"{p:.4f}"
+
+
 class AlpacaBroker(Broker):
     supports_stop_orders = True  # the stop-loss rests at Alpaca, so it works while this service is down
     supports_notional = True  # a fractional BUY can be a dollar amount ("notional"): it never costs more than that
+    supports_extended_hours = True  # limit orders marked extended_hours: pre-market, after-hours and overnight
 
     def __init__(self, key_id: str, secret_key: str, live: bool = False,
                  transport: httpx.BaseTransport | None = None, fill_wait_seconds: float = 10.0):
@@ -349,17 +401,17 @@ class AlpacaBroker(Broker):
         one-sided: then the trade stays, and the caller sees how old it is)."""
         if (r := _round) is not None:
             return r.quote(self, symbol)
-        r = self._get(self._data, f"/v2/stocks/{symbol}/snapshot", feed="iex")  # the latest trade and bid/ask, one call
+        r = self._get(self._data, f"/v2/stocks/{symbol}/snapshot", feed=feed())  # the latest trade and bid/ask, one call
         if r.status_code != 200:
             raise BrokerError(f"Alpaca quote {symbol}: {r.status_code} {r.text[:200]}")
         price = _snapshot_price(r.json())
         if price is None:
-            raise BrokerError(f"Alpaca quote {symbol}: no IEX trade and no usable bid/ask")
+            raise BrokerError(_no_price(symbol))
         return price
 
     def _snapshots(self, symbols: list[str]) -> dict[str, dict]:
         """The latest trade and bid/ask of many symbols in one call: {symbol: snapshot}; an unknown symbol isn't there."""
-        r = self._get(self._data, "/v2/stocks/snapshots", symbols=",".join(symbols), feed="iex")
+        r = self._get(self._data, "/v2/stocks/snapshots", symbols=",".join(symbols), feed=feed())
         if r.status_code != 200:
             raise BrokerError(f"Alpaca quotes: {r.status_code} {r.text[:200]}")
         return {s: snap for s, snap in (r.json() or {}).items() if snap}
@@ -403,17 +455,23 @@ class AlpacaBroker(Broker):
                 return out
         raise BrokerError(f"Alpaca bars: more than {BARS_MAX_PAGES} pages")
 
-    def submit(self, symbol: str, side: str, qty: float, client_order_id: str, notional: float | None = None) -> BrokerOrder:
+    def submit(self, symbol: str, side: str, qty: float, client_order_id: str, notional: float | None = None,
+               limit_price: float | None = None) -> BrokerOrder:
         # A dollar amount, or shares (a fraction too: Alpaca takes both on market orders good for the day, like this
-        # one). By dollars the fill can't cost more than that even when the price moved since the quote
+        # one). By dollars the fill can't cost more than that even when the price moved since the quote.
+        # With limit_price: a limit order marked extended_hours, which Alpaca works before the open, after the close and
+        # overnight (only limit orders trade then); "day" ends it with that part of the day if nothing fills it, and the
+        # bots cancel it sooner (trader.expire_limits)
         notional = notional if notional is not None and side == "BUY" else None
         size = {"notional": f"{notional:.2f}"} if notional is not None else {"qty": _qty(qty)}
+        kind = ({"type": "limit", "limit_price": _price(limit_price), "extended_hours": True} if limit_price is not None
+                else {"type": "market"})
         try:
             order = self._post_order({
                 "symbol": symbol,
                 **size,
                 "side": side.lower(),
-                "type": "market",
+                **kind,
                 "time_in_force": "day",  # an unfilled order expires at the close instead of lingering overnight
                 "client_order_id": client_order_id,
             })
@@ -422,17 +480,18 @@ class AlpacaBroker(Broker):
                 self._spent(symbol, qty, notional, None)  # it may have gone out: the account is read again
             raise
         if side == "BUY" and order.status != "rejected":
-            self._spent(symbol, qty, notional, order)
+            self._spent(symbol, qty, notional, order, limit_price)
         if not self.live and _scheduled.get():
             return order  # a scheduled dip check on the paper account: the next pass books the fill (see scheduled)
         # Market orders usually fill within a second or two; wait briefly so the UI shows the fill at once.
         # Anything still open after that is picked up by the scheduler's pending-order sync.
         return self._wait(client_order_id, order)
 
-    def _spent(self, symbol: str, qty: float, notional: float | None, order: BrokerOrder | None) -> None:
+    def _spent(self, symbol: str, qty: float, notional: float | None, order: BrokerOrder | None,
+               limit_price: float | None = None) -> None:
         """A paper buy went out in a pass: what it may cost comes off the pass's buying power (_Round.spendable): the
-        dollars, or the shares at the pass's price plus BUY_COST_MARGIN, or what it did cost once filled. Unknown
-        (sent without a price, or maybe not sent at all): the account is read again."""
+        dollars, or the shares at the limit, or at the pass's price plus BUY_COST_MARGIN, or what it did cost once
+        filled. Unknown (sent without a price, or maybe not sent at all): the account is read again."""
         if self.live or (rd := _round) is None:
             return
         price = rd.price_of(symbol)
@@ -442,6 +501,8 @@ class AlpacaBroker(Broker):
             cost = None
         elif notional is not None:
             cost = notional
+        elif limit_price is not None:
+            cost = qty * limit_price
         else:
             cost = qty * price * (1 + BUY_COST_MARGIN) if price else None
         rd.spent(cost)
@@ -455,7 +516,7 @@ class AlpacaBroker(Broker):
             "qty": _qty(qty),
             "side": "sell",
             "type": "stop",
-            "stop_price": f"{stop_price:.2f}" if stop_price >= 1 else f"{stop_price:.4f}",  # Alpaca's price increments
+            "stop_price": _price(stop_price),
             "time_in_force": "gtc",
             "client_order_id": client_order_id,
         })
@@ -604,8 +665,28 @@ class AlpacaBroker(Broker):
 
     def fractionable(self, symbol: str) -> bool:
         """Asked once a day per symbol on the paper account (a stale yes only gets a dollar order rejected); every time
-        on the live one."""
-        return (self._read_asset(symbol) if self.live else self._asset(symbol))[1]
+        on the live one. Outside regular hours (extended_hours) Alpaca must also split it then (FRACTIONAL_EXTENDED)."""
+        _, split, attributes = self._read_asset(symbol) if self.live else self._asset(symbol)
+        return split and (_hours.get() is None or FRACTIONAL_EXTENDED in attributes)
+
+    def price_delay(self, part: str) -> int:
+        return DELAYED_MINUTES if FEEDS.get(part) == "delayed_sip" else 0
+
+    def extended_blocked(self, symbol: str, part: str) -> str | None:
+        """Why Alpaca won't trade `symbol` in this part of the day: overnight, only the assets it marks
+        OVERNIGHT_TRADABLE, and not while OVERNIGHT_HALTED. From the asset read once a day; unknown = the order goes
+        out and Alpaca's answer counts."""
+        if part != "overnight":
+            return None
+        try:
+            attributes = self._asset(symbol)[2]
+        except BrokerError:
+            return None
+        if OVERNIGHT_TRADABLE not in attributes:
+            return f"Alpaca doesn't trade {symbol} overnight"
+        if OVERNIGHT_HALTED in attributes:
+            return f"{symbol} is halted in Alpaca's overnight session"
+        return None
 
     def buy_blocked(self, symbol: str) -> str | None:
         """The live account: a PTP without a qualified notice (see PTP_NO_EXCEPTION), from the asset read once a day (at

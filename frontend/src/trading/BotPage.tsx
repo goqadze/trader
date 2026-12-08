@@ -79,7 +79,10 @@ const orderColumns = (symbol: string): ColumnsType<Order> => [
     title: "Type", dataIndex: "order_type", width: 120,
     render: (t: string, o) => (t === "stop"
       ? <Tooltip title="Stop order held at the broker: becomes a market sell if the price trades at or below this level">stop @ {usd(o.stop_price)}</Tooltip>
-      : "market"),
+      : t === "limit"
+        // Outside regular hours Alpaca takes limit orders only
+        ? <Tooltip title={`Sent outside regular hours: fills at ${usd(o.limit_price ?? null)} or better, cancelled if still open after 5 minutes`}>limit @ {usd(o.limit_price ?? null)}</Tooltip>
+        : "market"),
   },
   { title: "Reason", dataIndex: "reason", width: 100, render: (r: string) => <Tooltip title={REASON_TIP[r]}><Tag color={REASON_COLOR[r] ?? "default"}>{r}</Tag></Tooltip> },
   {
@@ -304,6 +307,10 @@ export default function BotPage() {
   const dip = isDip(bot);
   const many = holdsMany(bot);
   const holding = many ? bot.holdings.length > 0 : bot.shares > 0;
+  // Run now trades (not a preview) while the bot is active and it is its trading time: regular hours, or for a dip bot
+  // trading 23/5 any part of the trading week (trading-service run_now decides the same way)
+  const extendedNow = dip && !!bot.extended_hours && !marketOpen && !!status.data?.hours;
+  const trades = bot.status === "active" && (marketOpen || extendedNow);
   const runNow = () =>
     act("run", async () => {
       const d = await tradingApi.runNow(bot.id);
@@ -400,16 +407,16 @@ export default function BotPage() {
           <Col flex="0 1 auto">
             <Space wrap>
               <Tooltip
-                title={marketOpen && bot.status === "active"
+                title={trades
                   ? rotation
                     ? "Rebalance now and trade towards the result. The month-end rebalance still happens."
                     : dip
-                    ? "Check every symbol now: sell what reached its target or stop, buy what is in the buy zone."
+                    ? `Check every symbol now: sell what reached its target or stop, buy what is in the buy zone${extendedNow ? ", with limit orders (outside regular hours)" : ""}.`
                     : "Decide now and trade on the result. Counts as today's next scheduled check."
                   : "Market closed or bot paused: shows what the bot would do, sends no order"}
               >
                 <Button icon={<ThunderboltOutlined />} loading={busy === "run"} onClick={runNow}>
-                  {marketOpen && bot.status === "active"
+                  {trades
                     ? rotation ? "Rebalance now" : dip ? "Check now" : "Run now"
                     : rotation ? "Preview rebalance" : dip ? "Preview check" : "Preview decision"}
                 </Button>

@@ -16,7 +16,8 @@ import PresetPicker from "./PresetPicker";
 import RulesFields, { type RulesForm, fromRulesForm, toRulesForm } from "./RulesFields";
 import { SignalLine } from "./SignalBell";
 import {
-  DEFAULT_PRICE_TIERS, type DipBotUpdate, type DipPreset, type DipPresetConfig, type DipRules, type DipSignal, INTERVALS, type WatchItem,
+  DEFAULT_PRICE_TIERS, type DipBotUpdate, type DipPreset, type DipPresetConfig, type DipRules, type DipSignal, EXTENDED_HOURS_BROKERS, INTERVALS,
+  type WatchItem,
   fallText, pickRules, sellText,
 } from "./types";
 
@@ -33,8 +34,9 @@ export const rulesOf = (b: Bot): DipRules => ({
 
 const intervalLabel = (b: Bot) => INTERVALS.find((i) => i.value === b.interval)?.label ?? b.interval;
 
-/** "Buys a 5% fall under the 5-day high · every 15 minutes · stop 5%": a dip bot's rules in a few words. */
-export const dipRules = (b: Bot) => `Buys ${fallText(rulesOf(b))} · ${intervalLabel(b)} · stop ${frac(b.stop_pct)}`;
+/** "Buys a 5% fall under the 5-day high · every 15 minutes · stop 5%": a dip bot's rules in a few words (· 23/5 when it
+ *  also trades outside regular hours). */
+export const dipRules = (b: Bot) => `Buys ${fallText(rulesOf(b))} · ${intervalLabel(b)}${b.extended_hours ? " · 23/5" : ""} · stop ${frac(b.stop_pct)}`;
 
 /** Run an API call, show its error, then let the page refresh. */
 function useAct(onChanged: () => void) {
@@ -313,6 +315,21 @@ export function DipParamsCard({ bot, onEdit, onChanged }: { bot: Bot; onEdit: ()
     ? flip("news", on, "Turn the news check on?", "before each buy it reads the symbol's news; bearish news blocks buying it for the rest of the day.",
       "News on: bearish news now blocks a buy")
     : flip("news", on, "Turn the news check off?", "it buys on prices only, without reading the news.", "News off: prices only"));
+  // 23/5: Alpaca bots only. Turning it on for a real-money bot is its own yes (confirm_extended_hours), on top of the bot's
+  const canExtend = EXTENDED_HOURS_BROKERS.includes(bot.broker);
+  const extended = (on: boolean) => confirm({
+    title: on ? "Trade outside regular hours too?" : "Regular hours only?",
+    content: on
+      ? `From now on it also checks pre-market (04:00-09:30), after-hours (16:00-20:00) and overnight (20:00-04:00 New York time): ` +
+        "it sells at the target or stop and buys new dips with limit orders, 1% past the price overnight and 2% before the open and " +
+        "after the close (Alpaca's free prices then are 15 minutes late). A limit not filled in 5 minutes is cancelled; time exits " +
+        "and top-ups wait for regular hours." + (bot.live ? " These are REAL-MONEY orders, when prices are thinner and can jump." : "")
+      : "it checks in regular hours only (9:30-16:00 New York time). A limit order still open is cancelled within 5 minutes.",
+    okText: on ? "Turn on" : "Turn off",
+    danger: on && bot.live,
+    onOk: () => act("extended_hours", () => tradingApi.updateDip(bot.id, { extended_hours: on, ...(on && bot.live && { confirm_extended_hours: true }) }),
+      on ? "Trading 23/5 from now on" : "Regular hours only"),
+  });
   return (
     <Card title="Rules" size="small" style={{ height: "100%" }} extra={<Button size="small" type="link" onClick={onEdit} disabled={bot.status === "archived"}>Edit</Button>}>
       <Descriptions column={1} size="small">
@@ -328,6 +345,16 @@ export function DipParamsCard({ bot, onEdit, onChanged }: { bot: Bot; onEdit: ()
           {frac(r.stop_pct)} under the buy, then blacklisted {r.reenable_days ? `for ${r.reenable_days} trading day${r.reenable_days > 1 ? "s" : ""}` : "until you re-enable it"}
         </Descriptions.Item>
         <Descriptions.Item label="Checks">{intervalLabel(bot)}</Descriptions.Item>
+        {canExtend && (
+          <Descriptions.Item label="Trading hours">
+            <Space>
+              <Switch size="small" checked={!!bot.extended_hours} loading={busy === "extended_hours"} disabled={bot.status === "archived"} onChange={extended} />
+              <span style={{ color: MUTED, fontSize: 12 }}>
+                {bot.extended_hours ? "23/5: also pre-market, after-hours and overnight, with limit orders" : "regular hours only (9:30-16:00 New York)"}
+              </span>
+            </Space>
+          </Descriptions.Item>
+        )}
         <Descriptions.Item label="Positions">up to {r.max_positions} at once, {frac(1 / r.max_positions)} of the equity each</Descriptions.Item>
         <Descriptions.Item label="Fractional shares">
           <Space>

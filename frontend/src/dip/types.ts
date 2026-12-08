@@ -226,10 +226,16 @@ export type DipPreset = SavedSetup<DipPresetConfig>;
 
 // --- The live bot ---------------------------------------------------------------------------------------
 
+/** Brokers whose dip bots may trade outside regular hours (23/5): kept in step with trading-service
+ *  brokers/__init__.py EXTENDED_HOURS_BROKERS (the new-bot form reads it from the broker list instead). */
+export const EXTENDED_HOURS_BROKERS = ["alpaca-paper", "alpaca-live"];
+
 export interface DipBotCreate extends DipRules {
   name?: string;
   broker: string;
   confirm_live?: boolean; // a real-money broker: you said yes to real orders
+  extended_hours?: boolean; // Alpaca only: also trade pre-market, after-hours and overnight (23/5), with limit orders
+  confirm_extended_hours?: boolean; // a real-money bot outside regular hours: its own yes
   allocated_cash: number;
   symbols: string[];
   fee_pct: number;
@@ -241,7 +247,8 @@ export interface DipBotCreate extends DipRules {
 
 /** A running dip bot's changes. symbols + setup_preset_id: switching to a saved setup, its whole watchlist (a held symbol
  *  left out still exits at its target or stop) and the tested setup it was saved from. */
-export type DipBotUpdate = Partial<DipRules & Pick<DipBotCreate, "name" | "fee_pct" | "slippage_pct" | "max_drawdown_pct" | "symbols" | "setup_preset_id">>;
+export type DipBotUpdate = Partial<DipRules & Pick<DipBotCreate, "name" | "fee_pct" | "slippage_pct" | "max_drawdown_pct" | "symbols" | "setup_preset_id"
+  | "extended_hours" | "confirm_extended_hours">>;
 
 /** One symbol on a dip bot's watchlist, as of its last check. */
 export interface WatchItem {

@@ -179,6 +179,9 @@ class Bot(Base):
     reenable_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Capital was added with "top up": the next check that can buy brings each holding up to a full slot (dip.top_up)
     top_up: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # Dip buyers on Alpaca: also check and trade outside regular hours, 23 hours a day five days a week (pre-market,
+    # after-hours, overnight), with limit orders (dip.trades_extended); NULL = regular hours only, as before
+    extended_hours: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, onupdate=utcnow)
@@ -415,7 +418,10 @@ OPEN_ORDER_STATUSES = ("new", "submitted")
 #   stop    a protective SELL resting at the broker (Alpaca) at the stop-loss price, good-till-canceled.
 #           It stays "submitted" for as long as the position is held, and fills by itself if the price
 #           falls to it -- even while this service is down. See trader.protect().
-ORDER_TYPES = ("market", "stop")
+#   limit   a dip bot's buy or sale outside regular hours (pre-market, after-hours, overnight), at most a few minutes:
+#           like a market order the position is in flux until it finishes (trader.expire_limits cancels it)
+ORDER_TYPES = ("market", "stop", "limit")
+WORKING_ORDER_TYPES = ("market", "limit")  # the ones that put a position in flux while they work
 
 
 class Order(Base):
@@ -429,8 +435,10 @@ class Order(Base):
     side: Mapped[str] = mapped_column(String(4))  # BUY | SELL
     symbol: Mapped[str | None] = mapped_column(String(16), nullable=True)  # NULL on orders from before: the bot's symbol
     # server_default: lets db.init_db add these columns to an existing orders table (old rows = market)
-    order_type: Mapped[str] = mapped_column(String(8), default="market", server_default="market")
+    order_type: Mapped[str] = mapped_column(String(8), default="market", server_default="market")  # market | stop | limit
     stop_price: Mapped[float | None] = mapped_column(Float, nullable=True)  # stop orders only: the trigger price
+    # Limit orders only (a dip bot's order outside regular hours): a BUY fills at most at it, a SELL at least at it
+    limit_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     # A dip bot's BUY: the price the fall started from, which becomes the holding's target once it fills
     reference_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     qty: Mapped[float] = mapped_column(Float)  # requested shares (fractions only from a dip or rotation bot with `fractional`)

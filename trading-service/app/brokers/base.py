@@ -38,17 +38,21 @@ class Broker(ABC):
     supports_stop_orders: bool = False
     # Takes a BUY as a dollar amount (submit's `notional`): the bots then send their fractional buys that way
     supports_notional: bool = False
+    # Trades outside regular hours (submit's `limit_price`): pre-market, after-hours, overnight (dip.trades_extended)
+    supports_extended_hours: bool = False
 
     @abstractmethod
     def quote(self, symbol: str) -> Quote:
         """Latest trade price. Raises BrokerError when unavailable."""
 
     @abstractmethod
-    def submit(self, symbol: str, side: str, qty: float, client_order_id: str, notional: float | None = None) -> BrokerOrder:
+    def submit(self, symbol: str, side: str, qty: float, client_order_id: str, notional: float | None = None,
+               limit_price: float | None = None) -> BrokerOrder:
         """Send a market order (`qty` may be a fraction of a share where fractionable() says so). With `notional`
         (brokers with supports_notional, a BUY of a fractionable symbol): buy that many dollars' worth instead, the
-        shares worked out at the fill; `qty` is only the estimate. May return 'submitted' (not filled yet); the scheduler
-        then polls lookup()."""
+        shares worked out at the fill; `qty` is only the estimate. With `limit_price` (brokers with
+        supports_extended_hours): a limit order that may also fill outside regular hours, never above that price for a
+        buy or below it for a sale. May return 'submitted' (not filled yet); the scheduler then polls lookup()."""
 
     @abstractmethod
     def lookup(self, client_order_id: str, cached: bool = False) -> BrokerOrder | None:
@@ -70,6 +74,16 @@ class Broker(ABC):
         """Shares the real account holds. None = nothing to reconcile against (simulator). cached=True: may come from a
         scheduler pass's one read of the whole account (Alpaca's shared_round), so a caller that would act on a
         difference asks again without it first."""
+        return None
+
+    def price_delay(self, part: str) -> int:
+        """Minutes quote() is behind on purpose in this part of the day outside regular hours (a free delayed feed);
+        the bots allow that much more age."""
+        return 0
+
+    def extended_blocked(self, symbol: str, part: str) -> str | None:
+        """Why this broker won't trade `symbol` in `part` of the day outside regular hours ("pre", "after",
+        "overnight"); None = it will."""
         return None
 
     def fractionable(self, symbol: str) -> bool:

@@ -173,6 +173,10 @@ class DipBotCreate(DipRules):
     max_drawdown_pct: float = Field(0.2, ge=0, le=1)
     setup_test_id: int | None = Field(None, ge=1)  # started from this Test results test: the bot keeps a copy of it
     setup_preset_id: int | None = Field(None, ge=1)  # or from a saved setup that keeps one (DipPreset.setup)
+    # Also trade outside regular hours, 23 hours a day (Alpaca only, dip.trades_extended). Not a tested rule: the
+    # backtest has no such hours, so it stays out of DipRules and saved setups
+    extended_hours: bool = False
+    confirm_extended_hours: bool = False  # a real-money bot with extended_hours: you said yes to those orders too
 
     @field_validator("symbols")
     @classmethod
@@ -256,6 +260,8 @@ class DipBotUpdate(BaseModel):
     fee_pct: float | None = Field(None, ge=0, le=0.05)
     slippage_pct: float | None = Field(None, ge=0, le=0.05)
     max_drawdown_pct: float | None = Field(None, ge=0, le=1)
+    extended_hours: bool | None = None  # trade outside regular hours too (Alpaca only)
+    confirm_extended_hours: bool = False  # required to turn extended_hours on for a real-money bot
     # Switching to a saved setup: the whole watchlist becomes these symbols (one left out that the bot holds still exits
     # at its target or stop) ...
     symbols: list[str] | None = Field(None, min_length=1, max_length=60)
@@ -848,6 +854,7 @@ class BotOut(StrategyParams):
     rebound: bool | None = None
     rebound_pct: float | None = None
     top_up: bool | None = None  # money was added with "top up": the next check that can buy tops up the holdings
+    extended_hours: bool | None = None  # also checks and trades outside regular hours, 23 hours a day (None = no)
     watchlist: list[WatchItemOut] = []
 
 
@@ -943,8 +950,9 @@ class OrderOut(BaseModel):
     updated_at: datetime
     side: str
     symbol: str | None  # None on orders from before it was stored: the bot's symbol
-    order_type: str  # market | stop
+    order_type: str  # market | stop | limit
     stop_price: float | None
+    limit_price: float | None = None  # limit orders (outside regular hours): a buy's highest price, a sale's lowest
     qty: float
     notional: float | None = None  # a BUY sent as dollars: qty is then the estimate, filled_qty what it bought
     reason: str
@@ -1009,11 +1017,15 @@ class BrokerInfo(BaseModel):
     live: bool
     available: bool
     reason: str
+    extended_hours: bool = False  # its dip bots may trade outside regular hours (Bot.extended_hours)
 
 
 class StatusOut(BaseModel):
     now: datetime
     market_open: bool
+    # Which part of the trading week it is: regular, pre, after or overnight (market.hours_at); None while nothing
+    # trades. Outside regular hours only dip bots with extended_hours trade.
+    hours: Literal["regular", "pre", "after", "overnight"] | None = None
     session_open: datetime | None  # today's open/close (UTC), None on a non-trading day
     session_close: datetime | None
     next_decision_at: datetime  # the soonest decision of any active bot (or the next close slot if none)

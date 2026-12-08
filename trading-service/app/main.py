@@ -29,11 +29,12 @@ from sqlalchemy.orm import Session, defer
 
 from . import auth, dip, fees, journal, ledger, notify, performance, risk_report, rotation, scheduler, studies, withdraw
 from . import sectors as badges
-from .brokers import SHARED_ACCOUNT_BROKERS, BrokerError, catalog, get_broker
+from .brokers import EXTENDED_HOURS_BROKERS, SHARED_ACCOUNT_BROKERS, BrokerError, catalog, get_broker
 from .config import settings
 from .db import SessionLocal, get_session, init_db, utcnow
-from .market import is_open, next_decision_time, ny_date, session_bounds
-from .models import (DIP, HOLDINGS_STRATEGIES, OPEN_ORDER_STATUSES, ROTATION, Bot, Decision, DipPreset, DipStudy, DipTest,
+from .brokers.alpaca import extended_hours
+from .market import hours_at, is_open, next_decision_time, ny_date, session_bounds
+from .models import (DIP, HOLDINGS_STRATEGIES, OPEN_ORDER_STATUSES, ROTATION, WORKING_ORDER_TYPES, Bot, Decision, DipPreset, DipStudy, DipTest,
                      Event, Holding, MoneyMove, Notification, Order, Signal, WatchItem)
 from .schemas import (AccountOut, ArchivedBot, ArchivedOut, BotBrief, BotCreate, BotKind, BotLedgerOut, BotOut, BotSetupSave, BotSort, BotTableOut, BotTotals, BotUpdate, CapitalAdd, CapitalWithdraw, DecisionOut, DipBotCreate, DipBotUpdate, DipPresetIn,
                       DipPresetOut, DipStudyIn, DipStudyOut, DipStudySummaryOut, DipTestDetailOut, DipTestIn, DipTestOut, DipTestPageOut, DrawdownsOut,
@@ -300,6 +301,7 @@ def status(session: Session = Depends(get_session)):
     return StatusOut(
         now=now,
         market_open=is_open(now),
+        hours=part[0] if (part := hours_at(now)) else None,
         session_open=bounds[0] if bounds else None,
         session_close=bounds[1] if bounds else None,
         next_decision_at=min(upcoming, default=next_decision_time(now, settings.decision_minutes_before_close)),
@@ -760,13 +762,15 @@ def create_dip_bot(body: DipBotCreate, session: Session = Depends(get_session)):
     """A dip buyer: watches `symbols` and buys any that fell drop_pct during the last `lookback` days (or hours),
     selling it back up (dip.py). A real-money broker needs confirm_live. The watchlist can change while it runs."""
     live = _usable_broker_or_422(body.broker, body.confirm_live)
+    if body.extended_hours:
+        _extended_hours_or_422(body.broker, live, body.confirm_extended_hours)
     if clash := _symbol_clash(session, body.broker, body.symbols, holdings_bot=True):
         raise HTTPException(409, _clash_text(clash, body.broker))
     setup = _new_bot_setup(session, body, "dip")
     prices = _prices_or_422(body.symbols)  # also the benchmark: the starting watchlist held in equal parts
     now = utcnow()
     params = body.model_dump(exclude={"name", "broker", "allocated_cash", "symbols", "confirm_live", "setup_test_id",
-                                      "setup_preset_id"})
+                                      "setup_preset_id", "confirm_extended_hours"})
     bot = Bot(name=body.name or f"Dip buyer on {len(body.symbols)} symbol{'s' if len(body.symbols) > 1 else ''}",
               symbol="DIP", broker=body.broker, status="active", strategy=DIP, allocated_cash=body.allocated_cash,
               cash=body.allocated_cash, peak_equity=body.allocated_cash, universe=body.symbols, benchmark_prices=prices,
@@ -782,12 +786,23 @@ def create_dip_bot(body: DipBotCreate, session: Session = Depends(get_session)):
     return _bot_out(session, bot)
 
 
+def _extended_hours_or_422(broker: str, live: bool, confirmed: bool) -> None:
+    """Trading outside regular hours: only on a broker that does (Alpaca), and on a real-money bot only once confirmed
+    on its own, besides confirm_live: its orders then fill on thinner books and, before the open and after the close,
+    on prices 15 minutes late."""
+    if broker not in EXTENDED_HOURS_BROKERS:
+        raise HTTPException(422, "trading outside regular hours needs an Alpaca account (paper or live)")
+    if live and not confirmed:
+        raise HTTPException(422, "real-money bot outside regular hours: set confirm_extended_hours=true to confirm")
+
+
 def _dip_rules_text(bot: Bot) -> str:
     sell = "back at that price" if bot.target_mode == "reference" else f"{bot.rise_pct:.1%} above the buy"
     extras = [x for x in (f"waits to turn up {bot.rebound_pct:.1%} from the low" if bot.rebound else "",
                           f"sell after {bot.max_hold_days} trading days" if bot.max_hold_days else "",
                           "bearish news blocks a buy" if bot.news else "", "only in an uptrend" if bot.trend_filter else "",
-                          "buys fractions of a share" if bot.fractional else "") if x]
+                          "buys fractions of a share" if bot.fractional else "",
+                          "also trades outside regular hours (23/5, limit orders)" if bot.extended_hours else "") if x]
     return (f"Checks every {bot.interval}; buys {dip.fall_label(bot)} under the {dip.window_label(bot)}, "
             f"{bot.max_positions} slots; sells {sell}, stop {bot.stop_pct:.1%} (then blacklisted"
             f"{f' for {bot.reenable_days} trading days' if bot.reenable_days else ''})"
@@ -818,6 +833,9 @@ def update_dip_bot(bot_id: int, body: DipBotUpdate, session: Session = Depends(g
         bot = _dip_bot(session, bot_id)
         fields = body.model_dump(exclude_unset=True, exclude_none=True)
         symbols, preset_id = fields.pop("symbols", None), fields.pop("setup_preset_id", None)
+        confirmed = fields.pop("confirm_extended_hours", False)
+        if fields.get("extended_hours") and not bot.extended_hours:
+            _extended_hours_or_422(bot.broker, _is_live(bot), confirmed)
         merged = {k: fields.get(k, getattr(bot, k)) for k in ("interval", "lookback", "lookback_unit")}
         try:
             check_window(merged["interval"], merged["lookback"], merged["lookback_unit"])
@@ -842,7 +860,10 @@ def update_dip_bot(bot_id: int, body: DipBotUpdate, session: Session = Depends(g
                 setattr(bot, field, value)
                 changes.append(f"{field} {old} → {value}")
         if changes:
-            log_event(session, bot.id, "params", "Changed: " + ", ".join(changes), now=now)
+            live_extended = bool(bot.extended_hours) and _is_live(bot) and any(c.startswith("extended_hours ") for c in changes)
+            log_event(session, bot.id, "params", "Changed: " + ", ".join(changes)
+                      + (" (REAL MONEY: trades outside regular hours from now on, confirmed)" if live_extended else ""),
+                      "warning" if live_extended else "info", now=now)
             changed = True
         if new or gone:  # a symbol it holds stays held: it exits at its target or stop, like one removed by hand
             held = {h.symbol for h in holdings(session, bot)}
@@ -1129,7 +1150,8 @@ def withdraw_bot_capital(bot_id: int, body: CapitalWithdraw, session: Session = 
 @app.post("/bots/{bot_id}/run", response_model=DecisionOut)
 def run_now(bot_id: int, session: Session = Depends(get_session)):
     """Decide right now. Trades only if the market is open AND the bot is active; otherwise it's a
-    preview that shows what the bot would do without sending anything."""
+    preview that shows what the bot would do without sending anything. A dip bot with extended_hours counts the
+    pre-market, after-hours and overnight as open, on that part of the day's prices and with limit orders."""
     with _Locked(bot_id):
         bot = _get_bot(session, bot_id)
         if bot.status == "archived":
@@ -1140,7 +1162,12 @@ def run_now(bot_id: int, session: Session = Depends(get_session)):
         if bot.strategy == ROTATION:
             return rotation.rebalance(session, bot, broker, now, kind)
         if bot.strategy == DIP:
-            return dip.check(session, bot, broker, now, kind)
+            at = hours_at(now)
+            part = at[0] if at and at[0] != "regular" and dip.trades_extended(bot) else None
+            if part:
+                kind = "manual" if bot.status == "active" else "preview"
+            with extended_hours(part):
+                return dip.check(session, bot, broker, now, kind, hours=part)
         return evaluate(session, bot, broker, now, kind)
 
 
@@ -1586,5 +1613,5 @@ def summary(session: Session = Depends(get_session)):
     """Counts for the overview header."""
     by_status = dict(session.execute(select(Bot.status, func.count()).group_by(Bot.status)).all())
     pending = session.scalar(select(func.count()).select_from(Order)
-                             .where(Order.order_type == "market", Order.status.in_(OPEN_ORDER_STATUSES)))
+                             .where(Order.order_type.in_(WORKING_ORDER_TYPES), Order.status.in_(OPEN_ORDER_STATUSES)))
     return {"bots_by_status": by_status, "pending_orders": pending}

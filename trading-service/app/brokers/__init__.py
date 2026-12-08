@@ -5,18 +5,21 @@ from .alpaca import AlpacaBroker
 from .base import Broker, BrokerError, BrokerOrder, Quote
 from .paper import PaperBroker
 
-__all__ = ["Broker", "BrokerError", "BrokerOrder", "Quote", "catalog", "get_broker", "SHARED_ACCOUNT_BROKERS"]
+__all__ = ["Broker", "BrokerError", "BrokerOrder", "Quote", "catalog", "get_broker", "SHARED_ACCOUNT_BROKERS",
+           "EXTENDED_HOURS_BROKERS"]
 
 # Brokers backed by ONE real account. Every bot there shares the account's position in a symbol, so a single-symbol
 # bot keeps its symbol to itself; dip and rotation bots book their own shares and may share (main._symbol_clash).
 SHARED_ACCOUNT_BROKERS = {"alpaca-paper", "alpaca-live"}
+# Brokers whose dip bots may trade outside regular hours (Bot.extended_hours): limit orders 23 hours a day (Alpaca)
+EXTENDED_HOURS_BROKERS = {"alpaca-paper", "alpaca-live"}
 
 
 def catalog() -> list[dict]:
     """Every broker with whether it can be used right now and why not (shown in the New bot form)."""
     paper_keys = bool(settings.alpaca_paper_key_id and settings.alpaca_paper_secret_key)
     live_keys = bool(settings.alpaca_live_key_id and settings.alpaca_live_secret_key)
-    return [
+    brokers = [
         {"name": "paper", "label": "Paper (built-in simulator)", "live": False, "available": True, "reason": ""},
         {"name": "alpaca-paper", "label": "Alpaca paper account", "live": False, "available": paper_keys,
          "reason": "" if paper_keys else "set ALPACA_PAPER_KEY_ID / ALPACA_PAPER_SECRET_KEY in trading-service/.env"},
@@ -25,6 +28,7 @@ def catalog() -> list[dict]:
          "reason": "" if settings.allow_live_trading and live_keys
          else "disabled: set ALLOW_LIVE_TRADING=true and the ALPACA_LIVE_* keys in trading-service/.env"},
     ]
+    return [{**b, "extended_hours": b["name"] in EXTENDED_HOURS_BROKERS} for b in brokers]
 
 
 def get_broker(bot) -> Broker:

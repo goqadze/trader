@@ -32,10 +32,17 @@ from .brokers import SHARED_ACCOUNT_BROKERS, Broker, BrokerError, BrokerOrder, Q
 from .config import settings
 from .decision_client import SignalError, get_signal
 from .market import NY, ny_date, session_bounds
-from .models import DIP, HOLDINGS_STRATEGIES, OPEN_ORDER_STATUSES, ROTATION, Bot, Decision, EquitySnapshot, Event, Holding, MoneyMove, Order
+from .models import DIP, HOLDINGS_STRATEGIES, OPEN_ORDER_STATUSES, ROTATION, WORKING_ORDER_TYPES, Bot, Decision, EquitySnapshot, Event, Holding, MoneyMove, Order
 from .shares import fmt_qty, same_qty, tidy
 
 logger = logging.getLogger("trading-service")
+
+# Outside regular hours only limit orders trade. A dip bot's order then goes out at the price it saw, moved this much
+# against itself (a buy above, a sale below), so it fills at once like a market order would, never worse than that:
+# overnight the price is a live bid/ask at most 1% wide (brokers/alpaca.py MAX_QUOTE_SPREAD), so 1% reaches its far side;
+# before the open and after the close it is 15 minutes old, so 2% leaves room for the move since
+EXTENDED_LIMIT = {"overnight": 0.01, "pre": 0.02, "after": 0.02}
+LIMIT_ORDER_MINUTES = 5  # a limit order still working after this long is canceled; the next check prices it again
 
 # ---------------------------------------------------------------------------
 # Per-bot lock: the scheduler and the API ("Run now", "Close position") must never
@@ -74,10 +81,11 @@ def log_event(session: Session, bot_id: int | None, kind: str, message: str, lev
 
 
 def open_orders(session: Session, bot: Bot) -> list[Order]:
-    """Market orders still working at the broker: the position is in flux until they finish.
-    A stop-loss order resting at the broker is NOT one of these (see resting_stop): it only waits."""
+    """Market (and outside regular hours limit) orders still working at the broker: the position is in flux until they
+    finish. A stop-loss order resting at the broker is NOT one of these (see resting_stop): it only waits."""
     return list(session.scalars(
-        select(Order).where(Order.bot_id == bot.id, Order.order_type == "market", Order.status.in_(OPEN_ORDER_STATUSES))
+        select(Order).where(Order.bot_id == bot.id, Order.order_type.in_(WORKING_ORDER_TYPES),
+                            Order.status.in_(OPEN_ORDER_STATUSES))
     ))
 
 
@@ -105,13 +113,14 @@ def bot_equity(session: Session, bot: Bot, price: float | None, held: list[Holdi
 
 def others_hold(session: Session, bot: Bot, symbol: str) -> tuple[float, dict[int, float]] | None:
     """A real account several bots trade on: the shares of `symbol` the OTHER bots on it hold by their records, in all
-    and per bot id. None while one of them has a market order for it working (the account is in flux: compare later).
+    and per bot id. None while one of them has a market or limit order for it working (the account is in flux: compare
+    later).
     The simulator gives every bot its own account: (0, {})."""
     if bot.broker not in SHARED_ACCOUNT_BROKERS:
         return 0.0, {}
     mates = (Bot.broker == bot.broker, Bot.id != bot.id)  # the other bots on this account
     working = select(Order.id).join(Bot, Bot.id == Order.bot_id).where(
-        *mates, Order.order_type == "market", Order.status.in_(OPEN_ORDER_STATUSES),
+        *mates, Order.order_type.in_(WORKING_ORDER_TYPES), Order.status.in_(OPEN_ORDER_STATUSES),
         func.coalesce(Order.symbol, Bot.symbol) == symbol)
     if session.scalar(working.limit(1)) is not None:
         return None
@@ -126,16 +135,17 @@ def others_hold(session: Session, bot: Bot, symbol: str) -> tuple[float, dict[in
 
 
 def _crossing(session: Session, bot: Bot, broker: Broker, side: str, symbol: str) -> Order | None:
-    """Another bot's order on the other side of `symbol` still working on this account: a market order, or (when
-    buying) a stop-loss resting at the broker. Alpaca rejects an order while one like that is open (wash-trade
-    protection). A market order sent but not booked yet is asked about first: a scheduled dip check on the paper account
-    doesn't wait for its fills (brokers.alpaca.scheduled), so it has usually filled already; it is booked by its own bot."""
+    """Another bot's order on the other side of `symbol` still working on this account: a market or limit order, or
+    (when buying) a stop-loss resting at the broker. Alpaca rejects an order while one like that is open (wash-trade
+    protection). A market or limit order sent but not booked yet is asked about first: a scheduled dip check on the
+    paper account doesn't wait for its fills (brokers.alpaca.scheduled), so it has usually filled already; it is booked
+    by its own bot."""
     opposite = "SELL" if side == "BUY" else "BUY"
-    types = ("market", "stop") if side == "BUY" else ("market",)
+    types = (*WORKING_ORDER_TYPES, "stop") if side == "BUY" else WORKING_ORDER_TYPES
     for other in session.scalars(select(Order).join(Bot, Bot.id == Order.bot_id).where(
             Bot.broker == bot.broker, Bot.id != bot.id, Order.side == opposite, Order.order_type.in_(types),
             Order.status.in_(OPEN_ORDER_STATUSES), func.coalesce(Order.symbol, Bot.symbol) == symbol).order_by(Order.id)):
-        if other.order_type == "market" and other.status == "submitted" and _finished_at_broker(broker, other):
+        if other.order_type in WORKING_ORDER_TYPES and other.status == "submitted" and _finished_at_broker(broker, other):
             continue
         return other
     return None
@@ -234,10 +244,20 @@ def fresh_quote(broker: Broker, bot: Bot, now: datetime) -> Quote:
 # Orders and fills
 # ---------------------------------------------------------------------------
 
+def limit_for(side: str, price: float, part: str) -> float:
+    """The limit price of an order outside regular hours (EXTENDED_LIMIT), in the broker's increments: a buy's rounded
+    up, a sale's down, so the rounding never makes it less likely to fill."""
+    raw = price * (1 + EXTENDED_LIMIT[part] if side == "BUY" else 1 - EXTENDED_LIMIT[part])
+    step = 100 if raw >= 1 else 10_000
+    return (math.ceil(raw * step - 1e-9) if side == "BUY" else math.floor(raw * step + 1e-9)) / step
+
+
 def submit_order(session: Session, bot: Bot, broker: Broker, side: str, qty: float, reason: str,
                  now: datetime, decision: Decision | None = None, stop_price: float | None = None,
-                 symbol: str | None = None, reference_price: float | None = None, notional: float | None = None) -> Order:
-    """Write-ahead order submission (a market order, or a resting SELL stop when stop_price is given), for the
+                 symbol: str | None = None, reference_price: float | None = None, notional: float | None = None,
+                 limit_price: float | None = None) -> Order:
+    """Write-ahead order submission (a market order, a resting SELL stop when stop_price is given, or a limit order
+    that may fill outside regular hours when limit_price is given: a dip bot's, see limit_for), for the
     bot's symbol or, on a rotation or dip bot, `symbol` (a dip buy carries its reference_price: the target to come).
     `notional`: a BUY of a fraction of a share goes out as that many dollars where the broker takes those
     (supports_notional), so a fill above the quote buys fewer shares instead of spending more than the bot has; `qty`
@@ -252,21 +272,27 @@ def submit_order(session: Session, bot: Bot, broker: Broker, side: str, qty: flo
     On a real account the whole of it holds account_lock: one order at a time there."""
     if notional is not None and not (side == "BUY" and stop_price is None and broker.supports_notional):
         notional = None
+    args = (session, bot, broker, side, qty, reason, now, decision, stop_price, symbol, reference_price, notional, limit_price)
     if bot.broker not in SHARED_ACCOUNT_BROKERS:
-        return _submit(session, bot, broker, side, qty, reason, now, decision, stop_price, symbol, reference_price, notional)
+        return _submit(*args)
     with account_lock(bot.broker):
-        return _submit(session, bot, broker, side, qty, reason, now, decision, stop_price, symbol, reference_price, notional)
+        return _submit(*args)
 
 
 def _submit(session: Session, bot: Bot, broker: Broker, side: str, qty: float, reason: str, now: datetime,
             decision: Decision | None, stop_price: float | None, symbol: str | None, reference_price: float | None,
-            notional: float | None) -> Order:
+            notional: float | None, limit_price: float | None = None) -> Order:
     symbol = symbol or bot.symbol
+    kind = "stop" if stop_price is not None else "limit" if limit_price is not None else "market"
     order = Order(bot_id=bot.id, decision_id=decision.id if decision else None, side=side, symbol=symbol, qty=qty, notional=notional,
-                  order_type="market" if stop_price is None else "stop", stop_price=stop_price, reference_price=reference_price,
+                  order_type=kind, stop_price=stop_price, limit_price=limit_price, reference_price=reference_price,
                   reason=reason, status="new", client_order_id=f"bot{bot.id}-{uuid.uuid4().hex[:16]}",
                   created_at=now, updated_at=now)
-    if refused := _refusal(session, bot, broker, side, qty, symbol):  # a real account other bots trade on too
+    if limit_price is not None and not broker.supports_extended_hours:
+        refused = (f"{broker.name} doesn't trade outside regular hours", False)
+    else:
+        refused = _refusal(session, bot, broker, side, qty, symbol)  # a real account other bots trade on too
+    if refused:
         why, pause = refused
         order.status, order.error = "rejected", why
         session.add(order)
@@ -279,7 +305,9 @@ def _submit(session: Session, bot: Bot, broker: Broker, side: str, qty: float, r
     session.add(order)
     session.commit()
     try:
-        if stop_price is None:
+        if limit_price is not None:
+            result = broker.submit(symbol, side, qty, order.client_order_id, notional=notional, limit_price=limit_price)
+        elif stop_price is None:
             result = broker.submit(symbol, side, qty, order.client_order_id, notional=notional)
         else:
             result = broker.submit_stop(symbol, qty, stop_price, order.client_order_id)
@@ -303,8 +331,10 @@ def apply_broker_state(session: Session, bot: Bot, order: Order, bo: BrokerOrder
     if bo.filled_qty == 0:  # rejected / canceled without any fill: nothing to book
         order.status = bo.status if bo.status in ("rejected", "canceled") else "canceled"
         order.error = bo.error
-        # Canceling a stop order is routine (it happens before every other sell); anything else deserves a look
-        routine = (order.order_type == "stop" and order.status == "canceled") or _paper_order_expired_at_close(bot, order, now)
+        # Canceling a stop order is routine (it happens before every other sell), and so is a limit order outside regular
+        # hours that nothing filled in time (expire_limits: the next check prices it again); anything else deserves a look
+        routine = ((order.order_type in ("stop", "limit") and order.status == "canceled")
+                   or _paper_order_expired_at_close(bot, order, now))
         log_event(session, bot.id, "order", f"{_label(order, bot)} {order.status}" + (f": {bo.error}" if bo.error else ""),
                   "info" if routine else "warning", now)
         return
@@ -342,10 +372,13 @@ def _paper_order_expired_at_close(bot: Bot, order: Order, now: datetime) -> bool
 
 
 def _label(order: Order, bot: Bot) -> str:
-    """How an order is named in the audit log: 'BUY 10 AAPL', 'BUY $30.00 of AAPL' or 'stop SELL 10 AAPL @ $95.20'."""
+    """How an order is named in the audit log: 'BUY 10 AAPL', 'BUY $30.00 of AAPL', 'stop SELL 10 AAPL @ $95.20' or
+    'limit SELL 10 AAPL @ $95.20'."""
     text = (f"{order.side} ${order.notional:,.2f} of {order.symbol or bot.symbol}" if order.notional is not None
             else f"{order.side} {fmt_qty(order.qty)} {order.symbol or bot.symbol}")
-    return f"stop {text} @ ${order.stop_price:.2f}" if order.order_type == "stop" else text
+    if order.order_type == "stop":
+        return f"stop {text} @ ${order.stop_price:.2f}"
+    return f"limit {text} @ ${order.limit_price:.2f}" if order.order_type == "limit" else text
 
 
 def _book_fill(bot: Bot, order: Order) -> None:
@@ -439,6 +472,25 @@ def sync_pending(session: Session, bot: Bot, broker: Broker, now: datetime, cach
                           "warning", now)
             continue
         apply_broker_state(session, bot, order, bo, now)
+    session.commit()
+
+
+def expire_limits(session: Session, bot: Bot, broker: Broker, now: datetime) -> None:
+    """Cancel the bot's limit orders still working LIMIT_ORDER_MINUTES after they went out (orders outside regular
+    hours: a thin book may never reach the limit). What filled before the cancel is booked; the rest is free again, and
+    the next check prices it anew instead of leaving an old price working into the open. A cancel the broker hasn't
+    confirmed yet is asked about on the next pass."""
+    late = now - timedelta(minutes=LIMIT_ORDER_MINUTES)
+    for order in open_orders(session, bot):
+        if order.order_type != "limit" or order.status != "submitted" or order.created_at > late:
+            continue
+        try:
+            bo = broker.cancel(order.client_order_id)
+        except BrokerError as e:
+            logger.warning("bot=%s cancel %s failed: %s", bot.id, order.client_order_id, e)
+            continue  # the next pass tries again
+        if bo is not None:
+            apply_broker_state(session, bot, order, bo, now)
     session.commit()
 
 

@@ -45,7 +45,9 @@ class PaperBroker(Broker):
     def quote(self, symbol: str) -> Quote:
         return self.price_source(symbol)
 
-    def submit(self, symbol: str, side: str, qty: float, client_order_id: str, notional: float | None = None) -> BrokerOrder:
+    def submit(self, symbol: str, side: str, qty: float, client_order_id: str, notional: float | None = None,
+               limit_price: float | None = None) -> BrokerOrder:
+        # No limit orders here (supports_extended_hours is False): trader._submit never sends one
         # Fills at the price the bot sized the order with (its own slippage): no dollar amounts needed (supports_notional)
         q = self.quote(symbol)
         # Slippage always hurts: buys fill a touch above the price, sells a touch below (same as the backtest)

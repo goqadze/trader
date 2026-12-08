@@ -180,6 +180,7 @@ export interface Bot extends Omit<StrategyParams, "strategy"> {
   rebound: boolean | null; // null on dip bots from before the option: they buy at once
   rebound_pct: number | null;
   fractional: boolean | null; // dip and rotation bots; null on bots from before the option: whole shares
+  extended_hours?: boolean | null; // dip bots on Alpaca: also trades pre-market, after-hours and overnight (23/5), with limit orders
   top_up?: boolean | null; // dip bots: money was added with "top up"; its next check that can buy tops up the holdings
   watchlist: WatchItem[];
 }
@@ -232,8 +233,11 @@ export interface Order {
   updated_at: string;
   side: "BUY" | "SELL";
   symbol: string | null; // null on orders from before it was stored: the bot's symbol
-  order_type: "market" | "stop"; // stop = the stop-loss resting at the broker until the price falls to it
+  // stop = the stop-loss resting at the broker until the price falls to it; limit = an order outside regular hours,
+  // which fills at limit_price or better and is cancelled if still open after 5 minutes
+  order_type: "market" | "stop" | "limit";
   stop_price: number | null;
+  limit_price?: number | null;
   qty: number; // with notional: only the estimate at the quote (filled_qty is what it bought)
   notional?: number | null; // a fractional BUY sent as dollars: the broker worked out the shares at the fill
   // rotation: in or out; rebalance: a trim or top-up; dip: a dip bot's buy; time: held its max days
@@ -349,11 +353,15 @@ export interface BrokerInfo {
   live: boolean;
   available: boolean;
   reason: string;
+  extended_hours?: boolean; // its dip bots may trade outside regular hours (Alpaca paper and live)
 }
 
 export interface TradingStatus {
   now: string;
   market_open: boolean;
+  // The part of the trading week: regular, pre (04:00-09:30), after (16:00-20:00), overnight (20:00-04:00 New York);
+  // null while nothing trades. Outside regular hours only dip bots trading 23/5 trade.
+  hours?: "regular" | "pre" | "after" | "overnight" | null;
   session_open: string | null;
   session_close: string | null;
   next_decision_at: string;

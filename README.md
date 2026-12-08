@@ -129,6 +129,27 @@ once a day before the close) it:
    that low, bearish turned bullish, still under the reference (a `rebound` signal). Back at the reference first =
    that dip is over. Dip bots created before the option keep buying at once.
 
+**Trade 23/5** (`extended_hours`, off by default; Alpaca paper and live only, switchable on a running bot): since
+2026-12-06 Nasdaq and NYSE Arca trade from Sunday 20:00 to Friday 20:00 New York time, and Alpaca takes orders then.
+A dip bot with the option also checks outside regular hours: **pre-market** 04:00-09:30, **after-hours** 16:00-20:00
+(to 17:00 after a 13:00 early close) and **overnight** 20:00-04:00, which belongs to the next trading day (none on the
+evening before a weekend or holiday; `market.py` `hours_at`). It checks at the end of each bar of its interval, but at
+least 15 and at most 60 minutes apart. Then:
+
+- it sells at the target or stop and buys new falls, all with **limit orders** (Alpaca takes no market orders then):
+  1% past the price overnight, 2% before the open and after the close, rounded so it never fills less often. A limit
+  still open after 5 minutes is cancelled (logged, no email) and the next check prices it again;
+- prices come from Alpaca's free feeds: `overnight` (real time) overnight, `delayed_sip` (15 minutes late) before the
+  open and after the close; the IEX feed has no quotes then. A price is the bid/ask midpoint, and only when the two
+  are within 1% of each other: a symbol without one is left as it was until a later check;
+- overnight it skips a symbol Alpaca doesn't trade then (`overnight_tradable`, `overnight_halted`) and buys fractions
+  only where Alpaca allows them outside regular hours (`fractional_eh_enabled`);
+- time exits (`max_hold_days`) and top-ups wait for regular hours; news and the trend filter work as usual.
+
+A real-money bot needs its own yes for it (`confirm_extended_hours`, on top of the live tick and the three live
+gates), because the books are thinner and prices can jump. "Run now" trades outside regular hours only for a bot with
+the option, and the header says which part of the day it is (`GET /status` `hours`). Backtests don't model it.
+
 On the Alpaca paper account (130+ dip bots on one account, a few hundred buys in one check, and Alpaca allows 200
 trading requests a minute per account) a scheduled check sends its orders without waiting for their fills: the
 check says "BUY $x of SYM sent; waiting for the fill", and the next scheduler pass, 30 seconds later, books the fills

@@ -13,7 +13,9 @@ Momentum rotation bots (see rotation.py) take the same steps their own way: no s
 prices and the account check every RISK_CHECK_MINUTES, a rebalance at each month's last close, and the orders of a
 rebalance still in progress sent on the following ticks. Dip buyers (see dip.py) too: prices and the account every
 RISK_CHECK_MINUTES, and a check of every watched symbol at the end of each bar of their interval (paused ones only
-check their holdings' exits).
+check their holdings' exits). Dip buyers with extended_hours do all that outside regular hours too, 23 hours a day five
+days a week (dip.trades_extended, market.hours_at), with the prices of that part of the day (brokers.alpaca
+.extended_hours) and limit orders; a limit order nothing filled within minutes is canceled (trader.expire_limits).
 
 Restart-safe by design: "which slots are already done?" comes from the database (Bot.last_decision_at),
 not from memory, so a restart at 15:40 doesn't decide twice. If the service is down for a slot's whole
@@ -31,15 +33,15 @@ from datetime import date, datetime, time, timedelta
 import pandas as pd
 from sqlalchemy import func, select, union
 
-from .brokers import SHARED_ACCOUNT_BROKERS, BrokerError, get_broker
-from .brokers.alpaca import scheduled, shared_round
+from .brokers import EXTENDED_HOURS_BROKERS, SHARED_ACCOUNT_BROKERS, BrokerError, get_broker
+from .brokers.alpaca import extended_hours, scheduled, shared_round
 from .config import settings
 from .db import SessionLocal, utcnow
 from .decision_client import get_signal
-from .market import NY, is_open, ny_date, session_bounds, sessions_since, slot_window
+from .market import NY, hours_at, is_open, ny_date, session_bounds, sessions_since, slot_window
 from . import dip, rotation, splits, withdraw, yahoo_cache
-from .models import DIP, HOLDINGS_STRATEGIES, OPEN_ORDER_STATUSES, ROTATION, Bot, Holding, Order, WatchItem
-from .trader import bot_lock, evaluate, log_event, protect, reconcile, sync_pending, watch
+from .models import DIP, HOLDINGS_STRATEGIES, OPEN_ORDER_STATUSES, ROTATION, WORKING_ORDER_TYPES, Bot, Holding, Order, WatchItem
+from .trader import bot_lock, evaluate, expire_limits, log_event, protect, reconcile, sync_pending, watch
 
 logger = logging.getLogger("trading-service")
 
@@ -162,6 +164,7 @@ def process_bot(bot_id: int, now: datetime, signal_fn=get_signal, broker_factory
                     session.commit()
                     return
                 if bot.strategy == DIP:
+                    expire_limits(session, bot, broker, now)  # outside regular hours: a limit order left unfilled
                     _process_dip(session, bot, broker, now, closes_fn, dip_fns or {})
                     session.commit()
                     return
@@ -209,20 +212,24 @@ def _process_rotation(session, bot: Bot, broker, now: datetime, closes_fn) -> No
 
 def _process_dip(session, bot: Bot, broker, now: datetime, closes_fn, fns: dict) -> None:
     """The scheduler pass for a dip buyer, after its pending orders were synced: the account and the prices every few
-    minutes (like a rotation bot: its holdings and the starting watchlist's value), a check at each interval."""
-    if not is_open(now):
+    minutes (like a rotation bot: its holdings and the starting watchlist's value), a check at each interval. In regular
+    hours; with extended_hours also before the open, after the close and overnight, on that part of the day's prices."""
+    at = hours_at(now)
+    if at is None or (at[0] != "regular" and not dip.trades_extended(bot)):
         return
-    if _watch_due(bot, now):
-        _last_watch[bot.id] = now
-        if not rotation.reconcile(session, bot, broker, now):
-            return
-        rotation.watch(session, bot, broker, now, closes_fn)
-    if _check_due(bot, now):
-        before = bot.last_decision_at
-        with scheduled():  # its paper orders don't wait for their fills: the next pass books them
-            dip.check(session, bot, broker, now, "scheduled", **fns)
-        if bot.last_decision_at == before:  # the price download failed
-            _retry_after[bot.id] = now + SIGNAL_RETRY
+    hours = None if at[0] == "regular" else at[0]
+    with extended_hours(hours):
+        if _watch_due(bot, now):
+            _last_watch[bot.id] = now
+            if not rotation.reconcile(session, bot, broker, now):
+                return
+            rotation.watch(session, bot, broker, now, closes_fn, extended=hours is not None)
+        if _check_due(bot, now):
+            before = bot.last_decision_at
+            with scheduled():  # its paper orders don't wait for their fills: the next pass books them
+                dip.check(session, bot, broker, now, "scheduled", hours=hours, **fns)
+            if bot.last_decision_at == before:  # the price download failed
+                _retry_after[bot.id] = now + SIGNAL_RETRY
 
 
 def _log_error_throttled(session, bot_id: int, e: Exception, now: datetime) -> None:
@@ -245,10 +252,21 @@ def _which(live: bool | None) -> tuple:
     return () if live is None else ((Bot.broker == "alpaca-live") if live else (Bot.broker != "alpaca-live"),)
 
 
-def round_symbols(session, live: bool | None = None) -> list[str]:
+def _extended_only(now: datetime | None) -> bool:
+    """Is it outside regular hours (or the market closed), when only the dip bots with extended_hours trade?"""
+    if now is None:
+        return False
+    at = hours_at(now)
+    return at is None or at[0] != "regular"
+
+
+def round_symbols(session, live: bool | None = None, now: datetime | None = None) -> list[str]:
     """Every symbol the bots on Alpaca may ask a price of in a pass: what they hold, what the dip bots watch, and the
-    single-symbol bots' symbols. The pass reads them all in one go (brokers.alpaca.shared_round)."""
+    single-symbol bots' symbols. The pass reads them all in one go (brokers.alpaca.shared_round). Outside regular hours
+    (`now`) only those of the dip bots that trade then: that part of the day's feed has no need of the others."""
     on_alpaca = (Bot.status != "archived", Bot.broker.in_(SHARED_ACCOUNT_BROKERS), *_which(live))
+    if _extended_only(now):
+        on_alpaca = (*on_alpaca, Bot.strategy == DIP, Bot.extended_hours.is_(True), Bot.broker.in_(EXTENDED_HOURS_BROKERS))
     return sorted(set(session.scalars(union(
         select(Holding.symbol).join(Bot, Bot.id == Holding.bot_id).where(*on_alpaca),
         select(WatchItem.symbol).join(Bot, Bot.id == WatchItem.bot_id).where(*on_alpaca),
@@ -257,10 +275,10 @@ def round_symbols(session, live: bool | None = None) -> list[str]:
 
 def round_orders_since(session, now: datetime) -> datetime | None:
     """From when a pass reads the paper account's orders for the bots' lookups (brokers.alpaca.shared_round): the
-    oldest market order still working there by our records, a minute earlier, at most ORDERS_LOOKBACK back. None:
-    nothing working (a stop-loss resting at the broker for days is looked up on its own)."""
+    oldest market or limit order still working there by our records, a minute earlier, at most ORDERS_LOOKBACK back.
+    None: nothing working (a stop-loss resting at the broker for days is looked up on its own)."""
     oldest = session.scalar(select(func.min(Order.created_at)).join(Bot, Bot.id == Order.bot_id).where(
-        Bot.broker == "alpaca-paper", Order.order_type == "market", Order.status.in_(OPEN_ORDER_STATUSES)))
+        Bot.broker == "alpaca-paper", Order.order_type.in_(WORKING_ORDER_TYPES), Order.status.in_(OPEN_ORDER_STATUSES)))
     return None if oldest is None else max(oldest, now - ORDERS_LOOKBACK) - ORDERS_MARGIN
 
 
@@ -290,14 +308,18 @@ class PassPrices:
 def pass_wants(session, now: datetime, live: bool | None = None) -> tuple[dict[str, Wanted], Wanted | None]:
     """What the bots of a pass at `now` will ask Yahoo for (PassPrices' `bars` and `daily`): the conditions of
     _process_dip and _process_rotation. A dip bot checks its watchlist and holdings; a rotation or dip bot looks at its
-    universe every RISK_CHECK_MINUTES."""
-    if not is_open(now):
+    universe every RISK_CHECK_MINUTES. Outside regular hours only the dip bots that trade then (dip.trades_extended)."""
+    at = hours_at(now)
+    if at is None:
         return {}, None
+    extended_only = at[0] != "regular"
     today = ny_date(now)
     universes: set[str] = set()
     due: dict[int, tuple[str, date]] = {}  # a dip bot with a check due -> its bar interval, and from when it needs them
     kept = (Bot.status != "archived", Bot.strategy.in_((DIP, ROTATION)), *_which(live))
     for bot in session.scalars(select(Bot).where(*kept)):
+        if extended_only and not dip.trades_extended(bot):
+            continue
         try:
             if _watch_due(bot, now):
                 universes.update(bot.universe or [])
@@ -351,7 +373,7 @@ def tick(now: datetime, signal_fn=get_signal, broker_factory=get_broker, live: b
         with SessionLocal() as session:
             ids = list(session.scalars(select(Bot.id).where(Bot.status != "archived", *_which(live))
                                        .order_by((Bot.broker == "alpaca-live").desc(), Bot.id)))
-            symbols = round_symbols(session, live)
+            symbols = round_symbols(session, live, now)
             orders_since = None if live else round_orders_since(session, now)
             bars, daily = pass_wants(session, now, live)
         if paper:

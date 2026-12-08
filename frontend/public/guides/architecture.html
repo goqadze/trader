@@ -523,6 +523,10 @@ out.label  # a typed object, not free text</code></pre>
           <code>Broker</code> interface; live needs <code>confirm_live</code>.</li>
         <li>On a shared Alpaca account dip and rotation bots may trade the same symbols, each booking its own shares; a
           single-symbol bot keeps its symbol to itself (its stop-loss rests at Alpaca).</li>
+        <li>Dip bots on Alpaca can <b>trade 23/5</b> (<code>extended_hours</code>): pre-market, after-hours and overnight
+          too, with limit orders 1-2% past the price, on Alpaca's overnight feed or its 15-minute-late
+          <code>delayed_sip</code>; a limit still open after 5 minutes is cancelled. A live bot needs its own
+          <code>confirm_extended_hours</code>.</li>
         <li>Dip bots check at the end of each bar of their interval and post <b>signals</b> (down / rebound / up / stop / news) that
           the header's bell turns into pop-ups, desktop notifications, a sound or speech.</li>
         <li>Sign-in: Argon2id passwords, a JWT in an HttpOnly cookie, admin approval for new users; nginx asks
@@ -618,6 +622,10 @@ out.label  # a typed object, not free text</code></pre>
         <code>attributes</code> hold <code>ptp_no_exception</code>, e.g. <code>ET</code>): a non-US holder's sale can
         lose 10% to US withholding. Live bots don't send them (<code>Broker.buy_blocked</code>); Alpaca paper and the
         backtests still buy them.</dd>
+      <dt>Outside regular hours</dt><dd>Alpaca takes only limit orders (time in force <code>day</code>,
+        <code>extended_hours: true</code>), and IEX has no quotes then: <code>brokers/alpaca.py</code> picks the feed by the
+        part of the day (<code>extended_hours(part)</code>, a contextvar) and keeps each feed's prices apart in a pass.
+        The overnight session belongs to the next trading day (<code>market.hours_at</code>).</dd>
       <dt>Speed</dt><dd>Technical-only decisions take ~10 ms (≈3.5 s per backtest-year); with news a decision takes
         seconds (fetch + embed + LLM), so screen with news off and re-check the finalists with news on.</dd>
       <dt>Git</dt><dd>Never <code>git stash</code> in the main checkout: the hot-reloading containers would run the stashed

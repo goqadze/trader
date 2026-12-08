@@ -94,6 +94,10 @@ class FakeBroker(Broker):
         self.round_held: dict[str, float] | None = None  # what a cached position read answers (else the same as held)
         self.position_asks: list[tuple[str, bool]] = []  # (symbol, cached)
         self.lookups: list[tuple[str, bool]] = []  # (client_order_id, cached)
+        self.supports_extended_hours = True  # takes limit orders outside regular hours, like Alpaca
+        self.limits: list[float | None] = []  # each order's limit price (None = a market order)
+        self.extended_blocks: dict[str, str] = {}  # symbol -> why it isn't traded outside regular hours (extended_blocked)
+        self.delay = 0  # minutes its quotes are late outside regular hours (price_delay)
 
     def quote(self, symbol):
         return Quote(self.prices.get(symbol, self.price), self.quote_at or self.now or datetime.now(timezone.utc))
@@ -105,10 +109,17 @@ class FakeBroker(Broker):
         self.blocked_asks.append(symbol)
         return self.blocked.get(symbol)
 
-    def submit(self, symbol, side, qty, client_order_id, notional=None):
+    def price_delay(self, part):
+        return self.delay
+
+    def extended_blocked(self, symbol, part):
+        return self.extended_blocks.get(symbol)
+
+    def submit(self, symbol, side, qty, client_order_id, notional=None, limit_price=None):
         self.submitted.append((side, qty))
         self.sent.append((side, symbol, qty))
         self.notionals.append(notional)
+        self.limits.append(limit_price)
         if self.submit_mode == "raise":
             raise BrokerError("network down")
         if self.submit_mode == "reject":

@@ -1357,6 +1357,65 @@ def test_dip_bots_are_checked_and_real_money_needs_a_yes(api, monkeypatch):
     assert created["level"] == "warning" and "(REAL MONEY)" in created["message"]
 
 
+def test_trading_outside_regular_hours_is_for_alpaca_and_real_money_needs_its_own_yes(api, monkeypatch):
+    c, _, _ = api
+    r = c.post("/bots/dip", json={**BODY, "extended_hours": True})  # the built-in simulator has no such hours
+    assert r.status_code == 422 and "needs an Alpaca account" in r.text
+    monkeypatch.setattr(main, "catalog", lambda: [{**b, "available": True} for b in real_catalog()])
+    assert {b["name"]: b["extended_hours"] for b in real_catalog()} == {
+        "paper": False, "alpaca-paper": True, "alpaca-live": True}
+    paper = c.post("/bots/dip", json={**BODY, "broker": "alpaca-paper", "extended_hours": True})
+    assert paper.status_code == 201 and paper.json()["extended_hours"] is True
+    assert "also trades outside regular hours" in c.get(f"/bots/{paper.json()['id']}/events").json()[-1]["message"]
+    live_body = {**BODY, "symbols": ["c"], "broker": "alpaca-live", "confirm_live": True}
+    r = c.post("/bots/dip", json={**live_body, "extended_hours": True})
+    assert r.status_code == 422 and "confirm_extended_hours" in r.text
+    live = c.post("/bots/dip", json=live_body).json()
+    assert live["extended_hours"] is False
+    r = c.patch(f"/bots/{live['id']}/dip", json={"extended_hours": True})
+    assert r.status_code == 422 and "confirm_extended_hours" in r.text
+    assert c.get(f"/bots/{live['id']}").json()["extended_hours"] is False  # refused: nothing changed
+    r = c.patch(f"/bots/{live['id']}/dip", json={"extended_hours": True, "confirm_extended_hours": True})
+    assert r.status_code == 200 and r.json()["extended_hours"] is True
+    changed = c.get(f"/bots/{live['id']}/events").json()[0]  # newest first
+    assert changed["level"] == "warning" and "REAL MONEY: trades outside regular hours" in changed["message"]
+    r = c.patch(f"/bots/{live['id']}/dip", json={"extended_hours": False})  # back to regular hours: no yes needed
+    assert r.status_code == 200 and r.json()["extended_hours"] is False
+    sim = c.post("/bots/dip", json={**BODY, "symbols": ["c"]}).json()
+    r = c.patch(f"/bots/{sim['id']}/dip", json={"extended_hours": True})
+    assert r.status_code == 422 and "needs an Alpaca account" in r.text
+
+
+def test_run_now_trades_outside_regular_hours_only_for_a_bot_that_does(api, monkeypatch):
+    c, clock, broker = api
+    monkeypatch.setattr(main, "catalog", lambda: [{**b, "available": True} for b in real_catalog()])
+    ext = c.post("/bots/dip", json={**BODY, "broker": "alpaca-paper", "extended_hours": True}).json()
+    regular = c.post("/bots/dip", json={**BODY, "symbols": ["c"], "broker": "alpaca-paper"}).json()
+    clock["t"] = broker.now = at(1, 15, day=3)  # Monday 21:15 New York: overnight
+    d = c.post(f"/bots/{ext['id']}/run").json()
+    assert d["action"] == "BUY" and d["steps"][1] == "Overnight: limit orders 1% past the price"
+    assert broker.sent == [("BUY", "A", 48)] and broker.limits == [104.03]
+    assert c.post(f"/bots/{regular['id']}/run").json()["outcome"].startswith("Preview only")
+    assert len(broker.sent) == 1
+
+
+def test_status_says_which_part_of_the_trading_week_it_is(api):
+    """The header shows Pre-market / After-hours / Overnight session from this, and the bot page's Run now trades then
+    for a bot trading 23/5."""
+    c, clock, _ = api
+    for t, part in ((at(1, 15, day=3), "overnight"),  # Monday 21:15 New York
+                    (at(8, 30, day=3), "pre"),  # Tuesday 04:30
+                    (at(14, 0, day=3), "regular"),
+                    (at(21, 0, day=3), "after"),  # Tuesday 17:00
+                    (at(14, 0, day=7), None)):  # Saturday
+        clock["t"] = t
+        s = c.get("/status").json()
+        assert s["hours"] == part, t
+        assert s["market_open"] is (part == "regular")
+    flags = {b["name"]: b["extended_hours"] for b in c.get("/status").json()["brokers"]}
+    assert flags == {"paper": False, "alpaca-paper": True, "alpaca-live": True}
+
+
 def test_one_bot_per_symbol_on_a_real_account_counts_the_watchlist(api, monkeypatch):
     c, _, _ = api
     monkeypatch.setattr(main, "catalog", lambda: [{**b, "available": True} for b in real_catalog()])

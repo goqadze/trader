@@ -31,6 +31,18 @@ paused bot still checks its holdings' exits at each interval (no buys), like the
 check whose prices failed (Yahoo and Alpaca both): exits on the broker's quotes, no buys, and the check is tried again.
 A real-money broker works the same way (main.py asks for confirm_live when the bot is created).
 
+With `extended_hours` (Alpaca only, see trades_extended) the bot also checks outside regular hours, 23 hours a day five
+days a week: pre-market from 04:00, after-hours to 20:00, overnight 20:00-04:00 (market.hours_at), every bar of its
+interval but at least 15 and at most 60 minutes apart. Then:
+  - the price is the broker's bid/ask midpoint on that part of the day's feed (overnight live; before the open and
+    after the close the free SIP feed, 15 minutes late: price_delay), and a symbol whose bid/ask is more than 1% wide
+    isn't traded then;
+  - the reference is the same window of regular-hours bars, all of them closed by then;
+  - orders are limit orders (trader.limit_for: 1% past the price overnight, 2% on the late prices), canceled if
+    nothing fills them within minutes (trader.expire_limits); overnight only symbols the broker trades then;
+  - time exits (max_hold_days) and top-ups wait for regular hours.
+"today" is the trading day that part belongs to: overnight, the next one. The backtest has no such hours.
+
 Like trader.py and rotation.py, every function takes `now`, and the price download (`bars_fn`), the news (`news_fn`),
 the trend filter (`trend_fn`) and the daily moves (`moves_fn`) can be swapped, so tests replay any moment without the
 network.
@@ -46,16 +58,17 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import alpaca_prices, notify, splits, yahoo_cache
-from .brokers import Broker, BrokerError
+from .brokers import EXTENDED_HOURS_BROKERS, Broker, BrokerError
 from .config import settings
 from .db import utcnow
 from .decision_client import get_news
-from .market import NY, ny_date, session_bounds, sessions_after, sessions_since, slot_window
-from .models import Bot, Decision, Holding, Order, Signal, WatchItem
+from .market import NY, hours_at, hours_window, ny_date, session_bounds, sessions_after, sessions_since, slot_window
+from .models import DIP, Bot, Decision, Holding, Order, Signal, WatchItem
 from .rotation import MIN_TRADE_OF_SLOT, _quote, yahoo_closes
 from .schemas import DEFAULT_PRICE_TIERS
 from .shares import MIN_FRACTIONAL_ORDER, affordable, dollars, fmt_qty
-from .trader import _describe, bot_equity, holdings, log_event, mark_to_market, open_orders, others_hold, submit_order
+from .trader import (EXTENDED_LIMIT, _describe, bot_equity, holdings, limit_for, log_event, mark_to_market, open_orders,
+                     others_hold, submit_order)
 
 logger = logging.getLogger("trading-service")
 
@@ -67,6 +80,14 @@ MOVE_DAYS = 14  # drop_mode "volatility": a symbol's usual daily move is the ave
 MOVE_HISTORY_DAYS = 40  # calendar days of daily bars for them
 UNIT = {"days": "day", "hours": "hour"}
 NOT_SENT = ("rejected", "canceled", "failed")  # an order that ended without a fill (or was never sent: trader._refusal)
+EXTENDED_STEP = (15, 60)  # outside regular hours: a check every bar of the interval, at least / at most this many minutes
+HOURS_TEXT = {"overnight": "Overnight", "pre": "Pre-market (prices 15 min late)", "after": "After-hours (prices 15 min late)"}
+
+
+def trades_extended(bot: Bot) -> bool:
+    """Does this bot check and trade outside regular hours too? Its owner's choice (extended_hours, confirmed again on a
+    real-money bot: main.py), on a broker that trades then."""
+    return bool(bot.extended_hours) and bot.strategy == DIP and bot.broker in EXTENDED_HOURS_BROKERS
 
 
 # ---------------------------------------------------------------------------
@@ -178,21 +199,23 @@ def _download_bars(symbols: list[str], interval: str, start: date) -> pd.DataFra
     return close.sort_index()
 
 
-def stand(series: pd.Series | None, bot: Bot, moment: datetime, today: date) -> tuple[float | None, float | None]:
+def stand(series: pd.Series | None, bot: Bot, moment: datetime, today: date, extended: bool = False,
+          price_now: float | None = None) -> tuple[float | None, float | None]:
     """(reference, latest price) of one symbol at a check. The reference uses the bars that had closed before the
     current one, like the backtest's `references`: the highest of the last window_bars closes, or the first of them.
-    None while there aren't that many (a new listing, or a feed gap)."""
+    None while there aren't that many (a new listing, or a feed gap). `extended` (a check outside regular hours): the
+    price is `price_now`, the broker's then (None: it has none), and every regular-hours bar has closed before it."""
     if series is None:
-        return None, None
+        return None, price_now if extended else None
     s = series.dropna()
     if s.empty:
-        return None, None
-    price = float(s.iloc[-1])
+        return None, price_now if extended else None
+    price = price_now if extended else float(s.iloc[-1])
     if bot.interval == "1d":
         hist = s[[d < today for d in s.index.date]]
     else:  # the bar that just closed is "now"; the window is the ones before it
         hist = s[s.index <= moment - timedelta(minutes=INTERVAL_MINUTES[bot.interval])]
-    if len(hist) and hist.index[-1] == s.index[-1]:
+    if not extended and len(hist) and hist.index[-1] == s.index[-1]:
         hist = hist.iloc[:-1]  # out of hours (a preview) the latest bar IS the price: it can't be its own reference
     window = hist.tail(window_bars(bot))
     if len(window) < window_bars(bot):
@@ -282,15 +305,46 @@ def _moments(bot: Bot, day: date) -> list[datetime]:
     return out
 
 
+def _extended_moments(bot: Bot, day: date, part: str) -> list[datetime]:
+    """The check moments (UTC) of one part of trading day `day` outside regular hours ("overnight", "pre", "after"):
+    every bar of the interval from its start, EXTENDED_STEP minutes apart at least and at most."""
+    w = hours_window(day, part)
+    if w is None:
+        return []
+    low, high = EXTENDED_STEP
+    step = timedelta(minutes=min(max(INTERVAL_MINUTES[bot.interval], low), high))
+    out, t = [], w[0] + step
+    while t < w[1]:
+        out.append(t)
+        t += step
+    return out
+
+
+def _day_moments(bot: Bot, day: date) -> list[datetime]:
+    """All of trading day `day`'s check moments for this bot, in order: with extended_hours, its overnight (the evening
+    before) and pre-market ones first and its after-hours ones last."""
+    if not trades_extended(bot):
+        return _moments(bot, day)
+    return [*_extended_moments(bot, day, "overnight"), *_extended_moments(bot, day, "pre"), *_moments(bot, day),
+            *_extended_moments(bot, day, "after")]
+
+
 def check_moment(bot: Bot, now: datetime) -> datetime | None:
-    """The check this moment belongs to: the latest of today's moments at or before `now`, while the session (or the
-    close window) lasts. None before the first one, after the close, and on holidays."""
-    day = ny_date(now)
-    past = [m for m in _moments(bot, day) if m <= now]
-    if not past:
+    """The check this moment belongs to: the latest of the moments of the part of the day `now` is in, at or before
+    `now`, while that part lasts (regular hours; outside them only with trades_extended). None before the first one,
+    when the market is closed, and on holidays."""
+    at = hours_at(now)
+    if at is None:
         return None
-    bounds = session_bounds(day)
-    return past[-1] if bounds and now < bounds[1] else None
+    part, day = at
+    if part == "regular":
+        moments = _moments(bot, day)
+    elif trades_extended(bot):
+        moments = _extended_moments(bot, day, part)
+    else:
+        return None
+    past = [m for m in moments if m <= now]
+    return past[-1] if past else None
 
 
 def due(bot: Bot, now: datetime) -> bool:
@@ -309,7 +363,7 @@ def next_check_at(bot: Bot, now: datetime) -> datetime | None:
         return now
     day = ny_date(now)
     for _ in range(15):  # at most ~2 weeks of holidays in a row
-        for m in _moments(bot, day):
+        for m in _day_moments(bot, day):
             if m > now:
                 return m
         day += timedelta(days=1)
@@ -379,15 +433,19 @@ def _zone_note(bot: Bot, fall: float | None, move: float | None) -> str:
 
 
 def check(session: Session, bot: Bot, broker: Broker, now: datetime, kind: str, bars_fn=None, news_fn=None,
-          trend_fn=None, moves_fn=None, splits_fn=None) -> Decision | None:
+          trend_fn=None, moves_fn=None, splits_fn=None, hours: str | None = None) -> Decision | None:
     """One check of every symbol (see the module docstring): exits, then where each stands, then buys.
 
     kind: 'scheduled' (the interval), 'manual' (Run now while the market is open and the bot active), 'preview' (Run now
     otherwise: shows what it WOULD do; no order, no signal). A scheduled check that changed nothing leaves no Decision
     behind (a 15-minute bot checks 25 times a day): it returns None. Marks the check as done (last_decision_at) only
-    once the prices came in, so a failed download is retried; its exits run anyway, on the broker's quotes."""
+    once the prices came in, so a failed download is retried; its exits run anyway, on the broker's quotes.
+    `hours`: a check outside regular hours ("pre", "after", "overnight"; see the module's doc), inside the broker's
+    extended_hours() so its quotes are that part of the day's."""
     bars_fn, news_fn, trend_fn, moves_fn = bars_fn or yahoo_bars, news_fn or get_news, trend_fn or uptrend, moves_fn or daily_moves
-    today = ny_date(now)
+    at = hours_at(now) if hours else None
+    today = at[1] if at else ny_date(now)  # overnight: the next trading day
+    late = broker.price_delay(hours) if hours else 0
     trade = kind != "preview"
     buying = trade and bot.status == "active"
     items = watchlist(session, bot)
@@ -424,7 +482,16 @@ def check(session: Session, bot: Bot, broker: Broker, now: datetime, kind: str, 
                 reenable(item)
                 log_event(session, bot.id, "risk", f"{item.symbol} re-enabled: its blacklist after the stop-loss is over", now=now)
 
-    levels = {s: stand(closes[s] if s in closes else None, bot, moment, today) for s in symbols}
+    now_prices: dict[str, float | None] = {}  # outside regular hours: the broker's price of each symbol (None: none) ...
+    no_price: dict[str, str] = {}  # ... and why it has none (a bid/ask too wide, a stale price)
+    if hours:
+        for s in symbols:
+            try:
+                now_prices[s] = _quote(broker, s, now, fresh=trade, late=late).price
+            except BrokerError as e:
+                now_prices[s], no_price[s] = None, str(e)
+    levels = {s: stand(closes[s] if s in closes else None, bot, moment, today, bool(hours), now_prices.get(s))
+              for s in symbols}
     pending = {o.symbol for o in open_orders(session, bot)}
     lines: list[str] = []
     bought: list[str] = []
@@ -443,7 +510,7 @@ def check(session: Session, bot: Bot, broker: Broker, now: datetime, kind: str, 
             lines.append(f"{s}: an order is still pending at the broker")
             continue
         try:
-            q = _quote(broker, s, now, fresh=trade)
+            q = _quote(broker, s, now, fresh=trade, late=late)
         except BrokerError as e:
             lines.append(f"{s}: held, no quote to check its exits ({e})")
             continue
@@ -453,8 +520,8 @@ def check(session: Session, bot: Bot, broker: Broker, now: datetime, kind: str, 
             reason = "stop-loss"
         elif h.target_price is not None and q.price >= h.target_price:
             reason = "target"
-        elif bot.max_hold_days and sessions_since(ny_date(h.opened_at), today) >= bot.max_hold_days:
-            reason = "time"
+        elif bot.max_hold_days and not hours and sessions_since(ny_date(h.opened_at), today) >= bot.max_hold_days:
+            reason = "time"  # outside regular hours it waits for them: nothing urgent about it
         else:
             lines.append(f"{s}: held {fmt_qty(h.shares)} sh, ${q.price:.2f} ({_pct(change)} from the buy); target "
                          f"${h.target_price or 0:.2f}, stop ${h.stop_price or 0:.2f}")
@@ -462,10 +529,15 @@ def check(session: Session, bot: Bot, broker: Broker, now: datetime, kind: str, 
         if not trade:
             lines.append(f"{s}: would sell ({reason}) at ${q.price:.2f}, {_pct(change)} from the buy")
             continue
+        if hours and (why := broker.extended_blocked(s, hours)):
+            lines.append(f"{s}: {reason} at ${q.price:.2f} ({_pct(change)}), but {why}: sold in the next part of the "
+                         "day that trades it")
+            continue
         if split := _unrecorded_split(session, bot, broker, h, q.price, now):
             lines.append(split)
             continue
-        order = submit_order(session, bot, broker, "SELL", h.shares, reason, now, decide(), symbol=s)
+        order = submit_order(session, bot, broker, "SELL", h.shares, reason, now, decide(), symbol=s,
+                             limit_price=limit_for("SELL", q.price, hours) if hours else None)
         done = _describe(order)
         if order.status in NOT_SENT:  # still held: the next check tries again
             lines.append(f"{s}: {reason} at ${q.price:.2f} ({_pct(change)}), but {done.rstrip('.')}. Still held: tried again at "
@@ -512,9 +584,14 @@ def check(session: Session, bot: Bot, broker: Broker, now: datetime, kind: str, 
     zone: dict[str, bool] = {}
     entered: list[str] = []
     turned: dict[str, tuple[bool, float]] = {}  # waiting for the turn: symbol -> (first turn of its fall?, its low)
+    unpriced: set[str] = set()  # outside regular hours, no price to trade on now: its state stays as the last check left it
     for item in items:
         s = item.symbol
         ref, price = levels[s]
+        if hours and price is None:
+            zone[s] = False
+            unpriced.add(s)
+            continue
         item.checked_at, item.last_price, item.reference_price = now, price, ref
         item.drop = round(1 - price / ref, 6) if ref and price else None
         item.buy_drop = buy_fall(bot, ref, moves.get(s))
@@ -555,6 +632,7 @@ def check(session: Session, bot: Bot, broker: Broker, now: datetime, kind: str, 
 
     notes: dict[str, str] = {s: "it splits today: not bought or followed before tomorrow" for s in split_today
                              if s in by_symbol and s not in held}
+    notes.update({s: f"no price to trade on now ({no_price.get(s, 'none')})" for s in unpriced})
     candidates = sorted((i for i in items if i.status == "watching" and i.symbol not in held and i.symbol not in pending
                          and (i.symbol in turned if rebound else zone[i.symbol])), key=lambda i: -fall(i))
     in_use = len([s for s in held if s not in sold]) + len(pending - set(held))
@@ -575,6 +653,8 @@ def check(session: Session, bot: Bot, broker: Broker, now: datetime, kind: str, 
     if topping:  # money was added with "top up": the holdings get theirs first (see top_up)
         if trade and not buying:
             lines.append("Top-up of the holdings: waits until the bot is resumed")
+        elif hours:
+            lines.append("Top-up of the holdings: waits for regular hours")
         elif trade and not paid:
             lines.append("Top-up of the holdings: waits for the next check (buying power unknown)")
         else:  # a preview shows it; a check that can buy does it, once
@@ -605,6 +685,9 @@ def check(session: Session, bot: Bot, broker: Broker, now: datetime, kind: str, 
         if why := broker.buy_blocked(s):  # e.g. a partnership on Alpaca live: no order, so no rejection email each check
             notes[s] = f"not bought: {why}"
             continue
+        if hours and (why := broker.extended_blocked(s, hours)):  # e.g. not traded overnight
+            notes[s] = f"not bought: {why}"
+            continue
         if bot.trend_filter:
             if trend is None:
                 try:
@@ -617,7 +700,7 @@ def check(session: Session, bot: Bot, broker: Broker, now: datetime, kind: str, 
                 notes[s] = "not in an uptrend (50-day average under the 200-day)"
                 continue
         try:
-            q = _quote(broker, s, now)
+            q = _quote(broker, s, now, late=late)
         except BrokerError as e:
             notes[s] = f"no fresh quote ({e})"
             continue
@@ -640,7 +723,8 @@ def check(session: Session, bot: Bot, broker: Broker, now: datetime, kind: str, 
                        f"have a reason. {why}".strip(), "Not bought today.", q.price, ref, q.price / ref - 1)
                 notes[s] = "bearish news: not bought today"
                 continue
-        unit = q.price * (1 + bot.slippage_pct) * (1 + bot.fee_pct)
+        limit = limit_for("BUY", q.price, hours) if hours else None
+        unit = (limit or q.price * (1 + bot.slippage_pct)) * (1 + bot.fee_pct)  # a limit buy may cost up to its limit
         split, whole_why = bool(bot.fractional), ""
         if split:
             try:
@@ -654,7 +738,7 @@ def check(session: Session, bot: Bot, broker: Broker, now: datetime, kind: str, 
                         else f"a slot (${min(slot, budget):,.0f}) can't buy one share at ${q.price:.2f}{whole_why}")
             continue
         order = submit_order(session, bot, broker, "BUY", shares, "dip", now, decide(), symbol=s, reference_price=ref,
-                             notional=dollars(shares, unit, bot.fee_pct) if split else None)
+                             notional=dollars(shares, unit, bot.fee_pct) if split else None, limit_price=limit)
         if order.status in NOT_SENT:  # not bought: the fall is still followed, the slot and the money still free
             notes[s] = f"not bought: {_describe(order)}"
             continue
@@ -696,6 +780,8 @@ def check(session: Session, bot: Bot, broker: Broker, now: datetime, kind: str, 
             continue
         if item.status == "blacklisted":
             lines.append(f"{item.symbol}: blacklisted ({item.blacklist_reason or 'by you'}) {until_text(item.reenable_on)}")
+        elif item.symbol in unpriced:
+            lines.append(f"{item.symbol}: {notes[item.symbol]}")
         elif item.drop is None:
             lines.append(f"{item.symbol}: not enough prices yet for a {window_label(bot)}")
         elif rebound and item.dip_reference and item.symbol not in notes:
@@ -719,7 +805,8 @@ def check(session: Session, bot: Bot, broker: Broker, now: datetime, kind: str, 
     d.steps = [f"Buy {fall_label(bot)} under the {window_label(bot)}"
                + (f" once it turns up {bot.rebound_pct:.1%} from its low" if rebound else "") + "; sell at "
                f"{'the reference' if bot.target_mode == 'reference' else f'+{bot.rise_pct:.0%}'}, stop {bot.stop_pct:.0%}"
-               + ("; fractions of a share" if bot.fractional else "")] + lines
+               + ("; fractions of a share" if bot.fractional else "")] + (
+        [f"{HOURS_TEXT[hours]}: limit orders {EXTENDED_LIMIT[hours]:.0%} past the price"] if hours else []) + lines
     in_zone = [i.symbol for i in candidates]
     if bought or sold or topped:
         d.reasoning = _sentence("; ".join(filter(None, [f"bought {', '.join(bought)}" if bought else "",

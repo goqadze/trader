@@ -23,6 +23,8 @@ import {
 import type { AccountInfo, Bot, BotCreate, BotKind, BotSort, BotTable, BotTableQuery, TradingEvent, TradingStatus } from "./types";
 import { usePolling } from "./usePolling";
 
+const EXTENDED_LABEL = { pre: "Pre-market", after: "After-hours", overnight: "Overnight session" } as const;
+
 /** Market clock + scheduler heartbeat, shown on both trading pages. Given a bot, shows that bot's next decision. */
 export function MarketStatus({ status, bot }: { status: TradingStatus | null; bot?: Bot }) {
   if (!status) return null;
@@ -32,16 +34,24 @@ export function MarketStatus({ status, bot }: { status: TradingStatus | null; bo
   const note = status.scheduler_note.charAt(0).toUpperCase() + status.scheduler_note.slice(1); // written for emails too
   const t = slotTimes(status);
   const next = bot ? bot.next_decision_at : status.next_decision_at;
+  const extended = !status.market_open && status.hours && status.hours !== "regular" ? status.hours : null;
   return (
     <Space wrap size="middle">
-      <Badge status={status.market_open ? "success" : "default"} text={status.market_open ? "Market open" : "Market closed"} />
+      {extended ? (
+        <Tooltip title="Outside regular hours: only dip buyers set to trade 23/5 (Alpaca) check now, with limit orders">
+          <Badge status="processing" text={EXTENDED_LABEL[extended]} />
+        </Tooltip>
+      ) : (
+        <Badge status={status.market_open ? "success" : "default"} text={status.market_open ? "Market open" : "Market closed"} />
+      )}
       <Tooltip
         title={bot && isRotation(bot)
           ? `A rebalance on each month's last trading day at ${t.close} ET (earlier on half days)`
           : bot && isDip(bot)
           ? bot.interval === "1d"
             ? `A check of every watched symbol once a day at ${t.close} ET (earlier on half days)`
-            : `A check of every watched symbol at the end of each ${bot.interval} bar from the 9:30 open, until the close`
+            : `A check of every watched symbol at the end of each ${bot.interval} bar from the 9:30 open, until the close` +
+              (bot.extended_hours ? "; outside regular hours (23/5) at the end of each bar too, 15 to 60 minutes apart" : "")
           : bot
           ? `Every ${bot.rebalance_days} trading day${bot.rebalance_days === 1 ? "" : "s"} at ${checkTimes(bot.decide_at, t)} (earlier on half days)`
           : `The soonest decision of any active bot. Bots check at ${t.open} and/or ${t.close} ET, as each is set (earlier on half days)`}

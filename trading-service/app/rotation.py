@@ -122,11 +122,14 @@ def basket_value(bot: Bot, prices: dict[str, float]) -> float | None:
     return round(bot.allocated_cash * sum(ratios) / len(ratios), 2)
 
 
-def _quote(broker: Broker, symbol: str, now: datetime, fresh: bool = True) -> Quote:
+def _quote(broker: Broker, symbol: str, now: datetime, fresh: bool = True, late: int = 0) -> Quote:
+    """A price to trade on. `late`: minutes the feed is behind on purpose (outside regular hours the free SIP prices are
+    15 minutes late), added to the age allowed."""
     q = broker.quote(symbol)
-    if fresh and now - q.at > timedelta(minutes=settings.max_quote_age_minutes):
+    allowed = settings.max_quote_age_minutes + late
+    if fresh and now - q.at > timedelta(minutes=allowed):
         raise BrokerError(f"quote for {symbol} is stale (last trade {q.at.astimezone(NY):%Y-%m-%d %H:%M} New York, "
-                          f"over {settings.max_quote_age_minutes} min ago); not trading on stale data")
+                          f"over {allowed} min ago); not trading on stale data")
     return q
 
 
@@ -364,11 +367,17 @@ def step(session: Session, bot: Bot, broker: Broker, now: datetime) -> None:
 # Monitoring and manual control
 # ---------------------------------------------------------------------------
 
-def watch(session: Session, bot: Bot, broker: Broker, now: datetime, closes_fn=None) -> None:
+def watch(session: Session, bot: Bot, broker: Broker, now: datetime, closes_fn=None, extended: bool = False) -> None:
     """Every few minutes in market hours: refresh the holdings' prices and the universe's value, record equity and
-    let the drawdown breaker look at it."""
+    let the drawdown breaker look at it. `extended` (a dip bot outside regular hours): a holding without a usable price
+    then (a thin book overnight) keeps the one it had instead of failing the bot's pass."""
     for h in holdings(session, bot):
-        q = broker.quote(h.symbol)
+        try:
+            q = broker.quote(h.symbol)
+        except BrokerError:
+            if not extended:
+                raise
+            continue
         h.last_price, h.last_price_at = q.price, q.at
     try:
         value = basket_value(bot, universe_prices(bot.universe, ny_date(now), closes_fn))

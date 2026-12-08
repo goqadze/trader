@@ -2,7 +2,7 @@
 should bots decide. Uses exchange_calendars, which knows holidays and early closes (e.g. 13:00 on
 the day after Thanksgiving) -- a plain "Mon-Fri 9:30-16:00" rule gets those wrong."""
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
@@ -66,6 +66,53 @@ def slot_window(day: date, slot: str, minutes_after_open: int, minutes_before_cl
     if slot == "close":
         return close - timedelta(minutes=minutes_before_close), close
     raise ValueError(f"unknown decision slot {slot!r}")
+
+
+# Outside regular hours (bots with extended_hours, see dip.trades_extended). Alpaca takes orders five days a week from
+# Sunday 20:00 to Friday 20:00 New York time, in three parts besides the regular session:
+#   pre-market  04:00 to the open;
+#   after-hours the close to 20:00 (to 17:00 after a 13:00 early close);
+#   overnight   20:00 to 04:00, which belongs to the NEXT trading day (Alpaca dates its trades so, and there is none on
+#               the evening before a holiday or a weekend). Since 2026-12-06 Nasdaq and NYSE Arca trade it too.
+EXTENDED = ("overnight", "pre", "after")
+PRE_MARKET = time(4, 0)
+OVERNIGHT = time(20, 0)
+AFTER_HOURS = timedelta(hours=4)
+
+
+def _ny_at(day: date, t: time) -> datetime:
+    return datetime.combine(day, t, NY).astimezone(timezone.utc)
+
+
+def hours_window(day: date, part: str) -> tuple[datetime, datetime] | None:
+    """[start, end) in UTC of one part of trading day `day` ("overnight", "pre", "regular" or "after"; see EXTENDED),
+    or None when `day` has no session."""
+    bounds = session_bounds(day)
+    if bounds is None:
+        return None
+    open_, close = bounds
+    if part == "overnight":
+        return _ny_at(day - timedelta(days=1), OVERNIGHT), _ny_at(day, PRE_MARKET)
+    if part == "pre":
+        return _ny_at(day, PRE_MARKET), open_
+    if part == "regular":
+        return open_, close
+    if part == "after":
+        return close, close + AFTER_HOURS
+    raise ValueError(f"unknown part of the day {part!r}")
+
+
+def hours_at(now: datetime) -> tuple[str, date] | None:
+    """Which part of the trading week `now` is in, and the trading day it belongs to: ("regular", day), ("pre", day),
+    ("after", day) or ("overnight", the next trading day). None while nothing trades: weekends, holidays, the evening
+    before them, and 17:00-20:00 after an early close."""
+    day = ny_date(now)
+    for d, parts in ((day, ("pre", "regular", "after")), (day, ("overnight",)), (day + timedelta(days=1), ("overnight",))):
+        for part in parts:
+            w = hours_window(d, part)
+            if w is not None and w[0] <= now < w[1]:
+                return part, d
+    return None
 
 
 def sessions_since(last: date | None, today: date) -> int:

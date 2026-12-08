@@ -270,7 +270,7 @@
               <li><b>Lock the bot</b> so a button click and the scheduler can't act at the same moment. Busy? Skip it until the next tick.</li>
               <li><b>Finish pending orders:</b> any order still waiting at the broker gets looked up and booked. That includes a stop order the broker has just filled.</li>
               <li><b>Protect</b> (Alpaca): is a stop-loss order resting at the broker for the open position? If not, place one.</li>
-              <li><b>Market closed?</b> Stop here. Nothing trades outside 9:30–16:00 ET, on weekends, or on holidays.</li>
+              <li><b>Market closed?</b> Stop here. Nothing trades outside 9:30–16:00 ET, on weekends, or on holidays. The one exception: a dip buyer on Alpaca set to <b>trade 23/5</b> also checks pre-market (04:00), after-hours (to 20:00) and overnight (20:00–04:00, Sunday to Friday evening), with limit orders.</li>
               <li><b>Reconcile</b> (real brokers only): does the account really hold the shares the bot thinks it holds? If not → <span class="tag warn">paused</span>.</li>
               <li><b>Every 5 min: watch.</b> Get a fresh price, update today's equity point, check the drawdown breaker, check stop-loss / take-profit (see step 5).</li>
               <li><b>Decision due?</b> If yes → step 3.</li>
@@ -567,7 +567,8 @@
         <h3>Market &amp; time</h3>
         <dl class="terms">
           <div class="term"><dt>ET</dt><dd>New York time, the exchange's clock. Your clock (UTC+4) is 8 h ahead while the US is on summer time, 9 h in winter.<span class="ex">15:30 ET = 23:30 or 00:30 your time</span></dd></div>
-          <div class="term"><dt>Market hours</dt><dd>9:30–16:00 ET, Monday–Friday, except holidays. Orders only go out in these hours.</dd></div>
+          <div class="term"><dt>Market hours</dt><dd>9:30–16:00 ET, Monday–Friday, except holidays. Orders only go out in these hours, except for dip buyers set to trade 23/5.</dd></div>
+          <div class="term"><dt>Extended hours (23/5)</dt><dd>Pre-market 04:00–9:30, after-hours 16:00–20:00 and overnight 20:00–04:00 ET, Sunday to Friday evening. Fewer buyers and sellers, so wider gaps between bid and ask and bigger jumps; brokers take only limit orders then.<span class="ex">Overnight on Monday 21:00 ET counts as Tuesday's trading day</span></dd></div>
           <div class="term"><dt>Trading day (session)</dt><dd>A day the exchange is open. Weekends and holidays aren't trading days.</dd></div>
           <div class="term"><dt>Half day (early close)</dt><dd>Days the market closes at 13:00 (e.g. the day after Thanksgiving). Bots then decide at 12:30.</dd></div>
           <div class="term"><dt>Decision time (Check at)</dt><dd>Per bot: <b>before the close</b> (15:30 ET), <b>after the open</b> (10:00 ET), or <b>both</b>. Backtests can test all three; the 10:00 check is replayed from 30-minute prices.</dd></div>
