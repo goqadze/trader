@@ -4,7 +4,9 @@ one of all the others unless the last one is still going (see run_forever). For 
   1. resolves orders still pending at the broker          (any time)
      settles a withdrawal once its sales have finished     (withdraw.settle)
      and keeps the stop-loss resting at the broker         (brokers that can hold one: Alpaca)
-  2. checks the real account matches the bot's records   (market hours, real brokers only)
+  2. checks the real account matches the bot's records   (market hours, real brokers only; a gap in the whole account,
+                                                           most positions missing at once, makes every bot on it wait
+                                                           instead of pausing each: trader.account_gap)
   3. refreshes the price, records equity, enforces stops  (market hours, every RISK_CHECK_MINUTES)
   4. makes a decision when one is due                     (active bots, every `rebalance_days` trading days, at the
                                                            slots the bot chose: 30 min after the open and/or 30 min
@@ -41,7 +43,7 @@ from .decision_client import get_signal
 from .market import NY, hours_at, is_open, ny_date, session_bounds, sessions_since, slot_window
 from . import dip, rotation, splits, withdraw, yahoo_cache
 from .models import DIP, HOLDINGS_STRATEGIES, OPEN_ORDER_STATUSES, ROTATION, WORKING_ORDER_TYPES, Bot, Holding, Order, WatchItem
-from .trader import bot_lock, evaluate, expire_limits, log_event, protect, reconcile, sync_pending, watch
+from .trader import account_gap, bot_lock, evaluate, expire_limits, log_event, protect, reconcile, sync_pending, watch
 
 logger = logging.getLogger("trading-service")
 
@@ -159,6 +161,9 @@ def process_bot(bot_id: int, now: datetime, signal_fn=get_signal, broker_factory
                 broker = broker_factory(bot)
                 sync_pending(session, bot, broker, now, cached=True)
                 withdraw.settle(session, bot, now)  # a withdrawal whose sales have just finished
+                if account_gap(session, bot, broker, now):  # its account shows none of most of what the bots hold
+                    session.commit()
+                    return  # the broker's problem (trader.account_gap): wait, no orders, until the account shows them
                 if bot.strategy == ROTATION:
                     _process_rotation(session, bot, broker, now, closes_fn)
                     session.commit()

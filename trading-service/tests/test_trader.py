@@ -8,6 +8,7 @@ from conftest import FakeBroker, at, make_bot, signal
 from sqlalchemy import select
 
 from app.brokers import BrokerError
+from app import trader
 from app.decision_client import SignalError
 from app.models import Decision, EquitySnapshot, Event, Order
 from app.trader import (add_capital, benchmark_value, capital, evaluate, fresh_quote, reconcile, submit_order, sync_pending,
@@ -261,6 +262,20 @@ def test_reconcile_pauses_when_the_real_account_disagrees(session):
     assert bot.status == "paused"
     broker.held = 50
     assert reconcile(session, bot, broker, T) is True
+
+
+def test_single_symbol_bots_wait_instead_of_pausing_when_their_account_shows_none_of_most_positions(session):
+    bots = [make_bot(session, broker="alpaca-paper", symbol=s, shares=10, cash=9_000.0) for s in ("AAPL", "MSFT", "KO")]
+    broker = FakeBroker(now=T)
+    broker.held_by = {}  # the account shows none of them (2026-12-10, Alpaca paper)
+    assert [reconcile(session, bot, broker, T) for bot in bots] == [False] * 3
+    assert [bot.status for bot in bots] == ["active"] * 3
+    session.expire_all()
+    kinds = [e.kind for e in session.scalars(select(Event).where(Event.level == "error"))]
+    assert kinds == ["account-gap"]
+    broker.held_by = {"AAPL": 10, "MSFT": 10, "KO": 10}
+    assert trader.account_gap(session, bots[0], broker, T + timedelta(minutes=5)) is False  # back: they trade again
+    assert reconcile(session, bots[0], broker, T + timedelta(minutes=5)) is True
 
 
 def test_every_decision_is_kept_in_history(session):

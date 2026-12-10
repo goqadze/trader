@@ -515,7 +515,13 @@ Safety built in:
   symbol isn't bought on its split day. If the split data misses one, a sale whose share count and price both moved by
   the same ratio is held back and the bot pauses until the data has it.
 - **Reconciliation** (real brokers): if the account's shares don't match the bots' records (e.g. you traded by
-  hand), the bot pauses.
+  hand), the bot pauses. Unless the whole account looks off: when it shows none of at least 3 symbols, and at least
+  half of all the symbols its bots hold, at once (Alpaca's paper account once answered with only the night's two new
+  positions; nothing had been sold), that's the broker's problem, not trades by hand. Then no bot is paused: every
+  bot on that account waits, with no orders, one email says so (again every 6 hours while it lasts), each pass looks
+  again, and once the account shows the positions again one more email says so and the bots carry on, each with its
+  own account check (a bot whose holdings still don't match is paused then). If you closed those positions yourself,
+  pause the bots.
 - **Several bots, one symbol, one account**: dip and rotation bots may trade the same symbol on one real account.
   Each books only its own fills and sells only its own shares; the account check adds up all their records; a sale
   bigger than what the account holds beyond the other bots' shares isn't sent (it would sell theirs, or sell short)

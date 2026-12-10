@@ -35,7 +35,7 @@ from .config import settings
 from .market import NY, month_end_after, ny_date, slot_window
 from .models import Bot, Decision, Order
 from .shares import MIN_FRACTIONAL_ORDER, affordable, fmt_qty, same_qty, tidy
-from .trader import holdings, log_event, mark_to_market, open_orders, others_hold, submit_order
+from .trader import account_gap, holdings, log_event, mark_to_market, open_orders, others_hold, submit_order
 
 logger = logging.getLogger("trading-service")
 
@@ -409,6 +409,8 @@ def reconcile(session: Session, bot: Bot, broker: Broker, now: datetime) -> bool
         if not same_qty(qty, mine + theirs):
             qty = broker.position_qty(s)  # that read may be from earlier in the pass: the account itself, before pausing
         if not same_qty(qty, mine + theirs):
+            if account_gap(session, bot, broker, now, mismatch=True):
+                return False  # most of the account's positions are missing at once: the broker's problem, wait (no pause)
             if bot.status == "active":
                 bot.status = "paused"
                 records = (f"the bots' records say {fmt_qty(mine + theirs)} (this bot {fmt_qty(mine)}, "

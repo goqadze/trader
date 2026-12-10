@@ -168,7 +168,9 @@ def trade(session: Session, bot: Bot, order: Order, now: datetime) -> None:
 
 def from_event(session: Session, bot_id: int | None, kind: str, message: str, level: str, now: datetime | None) -> None:
     """trader.log_event: what in the audit log deserves an email. Routine (info) events don't."""
-    if kind == "error" or (level in ("warning", "error") and kind in ("order", "reconcile")):
+    # account-gap / account-back: a whole account missing most of its positions, and back (trader.account_gap); kinds
+    # of their own, so the email that it's back isn't held by the quiet hour after the one that it's missing
+    if kind == "error" or (level in ("warning", "error") and kind in ("order", "reconcile", "account-gap", "account-back")):
         category = "problems"
     elif level in ("warning", "error") and kind in ("risk", "halt"):
         category = "risk"

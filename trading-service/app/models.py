@@ -516,7 +516,7 @@ class Event(Base):
     bot_id: Mapped[int | None] = mapped_column(ForeignKey("bots.id"), nullable=True, index=True)  # None = system-wide
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, index=True)
     level: Mapped[str] = mapped_column(String(8), default="info")  # info | warning | error
-    kind: Mapped[str] = mapped_column(String(24))  # created | paused | resumed | params | order | risk | reconcile | error | halt
+    kind: Mapped[str] = mapped_column(String(24))  # created | paused | resumed | params | order | risk | reconcile | error | halt | account-gap | account-back
     message: Mapped[str] = mapped_column(Text)
 
 

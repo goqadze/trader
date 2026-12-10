@@ -818,6 +818,139 @@ def test_the_account_check_adds_up_every_bots_records(session):
     assert rotation.reconcile(session, one, broker, T15)  # bot #2's sale is still working: compared next time
 
 
+# --- A gap in the whole account: the broker shows none of most of what the bots hold (trader.account_gap) ---
+
+def _holding(session, bot, symbol, shares=10.0, price=100.0):
+    session.add(Holding(bot_id=bot.id, symbol=symbol, shares=shares, cost_basis=shares * price, entry_price=price,
+                        opened_at=T, stop_price=price / 2, target_price=price * 2))
+
+
+def _one_account(session, held: list[tuple[str, ...]], broker_name="alpaca-paper"):
+    """A dip bot per entry of `held` on one Alpaca account, each with 10 shares of its symbols; the account holds them."""
+    bots = [make_dip(session, broker=broker_name) for _ in held]
+    for bot, symbols in zip(bots, held):
+        for s in symbols:
+            _holding(session, bot, s)
+    session.commit()
+    broker = FakeBroker(now=T, prices=dict(QUOTES))
+    broker.held_by = {}
+    for symbols in held:
+        for s in symbols:
+            broker.held_by[s] = broker.held_by.get(s, 0) + 10.0
+    return bots, broker
+
+
+def _emails_on(session, monkeypatch):
+    from dataclasses import replace
+
+    from app import notify
+    from app.config import settings
+
+    monkeypatch.setattr(notify, "settings", replace(settings, smtp_host="smtp.test", smtp_username="bot@test.dev",
+                                                    smtp_from=""))
+    notify.save(session, {"enabled": True, "recipients": ["me@test.dev"], "categories": ["trades", "risk", "problems"]}, T)
+    session.commit()
+
+
+def _events(session, *kinds):
+    session.expire_all()
+    return list(session.scalars(select(Event).where(Event.kind.in_(kinds)).order_by(Event.id)))
+
+
+def test_a_gap_in_the_whole_account_pauses_no_bot_and_emails_once_when_it_starts_and_once_when_it_ends(session, monkeypatch):
+    # 2026-12-10: Alpaca's paper account answered with only the positions bought that night; every bot paused and emailed
+    from app.models import Notification
+
+    _emails_on(session, monkeypatch)
+    bots, broker = _one_account(session, [("A", "B"), ("C", "D"), ("D", "E"), ("JPM",)])
+    live = _one_account(session, [("X",)], "alpaca-live")[0][0]  # another account: no part of this
+    checked = []
+    monkeypatch.setattr(dip, "check", lambda session, bot, broker, now, kind, **fns: checked.append(bot.id))
+    everything, broker.held_by = {**broker.held_by, "X": 10.0}, {"JPM": 10.0, "X": 10.0}
+
+    def run(now):
+        scheduler._last_watch.clear()  # each pass looks at the account (every RISK_CHECK_MINUTES)
+        scheduler._retry_after.clear()
+        for bot in (*bots, live):
+            scheduler.process_bot(bot.id, now, broker_factory=lambda b: broker)
+
+    run(T)
+    run(T + timedelta(minutes=5))
+    session.expire_all()
+    assert [session.get(Bot, b.id).status for b in bots] == ["active"] * 4  # none paused
+    assert checked == [live.id] * 2  # the bots on that account wait: no check, no order; JPM's bot too
+    assert _events(session, "reconcile", "error") == []
+    gap, = _events(session, "account-gap")
+    assert gap.bot_id is None and gap.level == "error" and gap.message.startswith(
+        "Alpaca paper account shows none of 5 of the 6 symbols its bots hold. So many at once looks like a problem at "
+        "the broker, not trades by hand: its bots don't trade until it shows them again")
+    assert "Missing: A, B, C, D, E. If you closed these positions yourself, pause the bots on it." in gap.message
+    emails = list(session.scalars(select(Notification)))
+    assert [(n.kind, n.subject) for n in emails] == [
+        ("account-gap", "Alpaca paper account shows none of 5 of the 6 symbols its bots hold")]
+
+    broker.held_by = everything  # Alpaca shows them again
+    run(T + timedelta(minutes=40))
+    session.expire_all()
+    assert sorted(checked) == sorted([live.id] * 3 + [b.id for b in bots])  # each carries on
+    assert [session.get(Bot, b.id).status for b in bots] == ["active"] * 4
+    back, = _events(session, "account-back")
+    assert back.level == "warning" and back.message == (
+        "Alpaca paper account shows its bots' positions again, after 40 min. Its bots trade again; one whose holdings "
+        "still don't match the account is paused as usual.")
+    assert [n.kind for n in session.scalars(select(Notification).order_by(Notification.id))] == ["account-gap", "account-back"]
+
+
+def test_a_trade_by_hand_still_pauses_the_bots_holding_that_symbol(session):
+    bots, broker = _one_account(session, [("A", "B", "C", "D"), ("E", "F", "G")])
+    broker.held_by.update(A=0, B=0, C=0)  # three of the seven sold by hand: under half of them, no gap
+    assert not rotation.reconcile(session, bots[0], broker, T) and bots[0].status == "paused"
+    assert rotation.reconcile(session, bots[1], broker, T) and bots[1].status == "active"
+    assert _events(session, "account-gap") == [] and len(_events(session, "reconcile")) == 1
+    few, broker2 = _one_account(session, [("H",), ("I",)], "alpaca-live")  # an account of its own
+    broker2.held_by = {}  # both missing, but two symbols: never a gap (GAP_MIN_SYMBOLS)
+    assert not rotation.reconcile(session, few[0], broker2, T15) and few[0].status == "paused"
+    assert not rotation.reconcile(session, few[1], broker2, T15) and few[1].status == "paused"
+    assert _events(session, "account-gap") == []
+
+
+def test_a_gap_that_lasts_says_so_again_every_six_hours_not_every_pass(session):
+    bots, broker = _one_account(session, [("A", "B", "C")])
+    broker.held_by = {}
+    for minutes in (0, 5, 60, 6 * 60, 6 * 60 + 5):
+        assert not rotation.reconcile(session, bots[0], broker, T + timedelta(minutes=minutes))
+    first, again = _events(session, "account-gap")
+    assert "(since" not in first.message and bots[0].status == "active"
+    assert again.message.startswith("Alpaca paper account shows none of 3 of the 3 symbols its bots hold (since "
+                                    "2025-06-02 15:00 UTC). So many")
+
+
+def test_a_symbol_with_an_order_working_is_left_out_of_the_count(session):
+    bots, broker = _one_account(session, [("A", "B"), ("C", "D")])
+    broker.held_by = {}
+    session.add(Order(bot_id=bots[1].id, side="SELL", symbol="D", qty=10, reason="target", status="submitted",
+                      client_order_id="working", created_at=T, updated_at=T))  # D is in flux: not compared
+    session.commit()
+    assert not rotation.reconcile(session, bots[0], broker, T) and bots[0].status == "active"
+    gap, = _events(session, "account-gap")
+    assert gap.message.startswith("Alpaca paper account shows none of 3 of the 3 symbols its bots hold.")
+
+
+def test_in_a_gap_an_account_that_cant_be_read_keeps_its_bots_waiting_without_an_error_each(session, monkeypatch):
+    bots, broker = _one_account(session, [("A", "B", "C"), ("D",)])
+    broker.held_by = {"D": 10.0}
+    assert not rotation.reconcile(session, bots[0], broker, T)  # the gap starts
+
+    def broken(symbol, cached=False):
+        raise BrokerError("Alpaca positions 500: try again")
+
+    monkeypatch.setattr(broker, "position_qty", broken)
+    for bot in bots:
+        scheduler.process_bot(bot.id, T15, broker_factory=lambda b: broker)
+    assert _events(session, "error") == [] and len(_events(session, "account-gap")) == 1
+    assert trader.account_gap(session, bots[1], broker, T15 + timedelta(minutes=5))  # still waiting
+
+
 def test_a_pass_of_thirty_bots_on_one_account_asks_alpaca_twice_not_per_bot_and_symbol(session, monkeypatch):
     import httpx
 

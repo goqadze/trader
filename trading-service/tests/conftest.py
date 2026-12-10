@@ -221,6 +221,16 @@ def fresh_yahoo_cache():
     yahoo_cache._last_download = float("-inf")
 
 
+@pytest.fixture(autouse=True)
+def no_account_gap():
+    """No test sees a gap in an account another test opened (trader.account_gap keeps them in memory)."""
+    from app import trader
+
+    trader.forget_gaps()
+    yield
+    trader.forget_gaps()
+
+
 @pytest.fixture(scope="session", autouse=True)
 def schema():
     """Build the schema from the models once per run (drop first, so model changes are always picked up)."""

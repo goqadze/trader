@@ -28,7 +28,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import notify
-from .brokers import SHARED_ACCOUNT_BROKERS, Broker, BrokerError, BrokerOrder, Quote
+from .brokers import SHARED_ACCOUNT_BROKERS, Broker, BrokerError, BrokerOrder, Quote, catalog
 from .config import settings
 from .decision_client import SignalError, get_signal
 from .market import NY, ny_date, session_bounds
@@ -653,12 +653,119 @@ def reconcile(session: Session, bot: Bot, broker: Broker, now: datetime) -> bool
         qty = broker.position_qty(bot.symbol)  # the account itself: the pass's read may be from before
     if qty is None or same_qty(qty, bot.shares):
         return True
+    if account_gap(session, bot, broker, now, mismatch=True):
+        return False  # most of the account's positions are missing at once: the broker's problem, wait (no pause)
     if bot.status == "active":
         bot.status = "paused"
         log_event(session, bot.id, "reconcile",
                   f"Broker holds {fmt_qty(qty)} {bot.symbol} but the bot's records say {bot.shares}. Paused: check the "
                   "account (manual trades on this symbol?) before resuming.", "error", now)
     return False
+
+
+# ---------------------------------------------------------------------------
+# A gap in the whole account: the broker shows none of most of what the bots hold
+# ---------------------------------------------------------------------------
+# On 2026-12-10 at 03:02 New York, Alpaca's paper account answered its positions list with only the two bought that
+# night: every position from earlier days was missing (a problem on Alpaca's side; nothing was sold). Each bot's account
+# check paused it and emailed: 202 bots paused, 174 emails, each to be resumed by hand. A trade by hand touches one
+# symbol or a few; this many missing at once is the broker's. So before a bot is paused, the account as a whole is looked
+# at: if it shows none of at least GAP_MIN_SYMBOLS symbols, and at least GAP_SHARE of all the symbols its bots hold,
+# every bot on it waits instead (no orders, no pause) and one email says so. Every pass looks again; when the account
+# shows them again, one email says that and the bots carry on, each with its own account check as before (a bot whose
+# holdings still don't match is paused then).
+GAP_MIN_SYMBOLS = 3
+GAP_SHARE = 0.5
+GAP_REMIND = timedelta(hours=6)  # a gap that lasts gets one more email this often: the bots are still waiting
+_gaps: dict[str, dict] = {}  # broker name -> {"since", "told"}: in memory (a restart sees the gap again, says so again)
+_gap_found: dict[str, datetime] = {}  # broker name -> the pass (its `now`) that last found it in a gap
+_gap_lock = threading.Lock()
+
+
+def forget_gaps() -> None:
+    """Tests: no gap another test saw."""
+    with _gap_lock:
+        _gaps.clear()
+        _gap_found.clear()
+
+
+def account_gap(session: Session, bot: Bot, broker: Broker, now: datetime, mismatch: bool = False) -> bool:
+    """Is `bot`'s real account in a gap (see above), so the bot should wait rather than trade or be paused?
+    mismatch=False (the scheduler, every bot's pass): only a gap seen earlier is looked at again, nothing otherwise.
+    mismatch=True (the account check found a difference): the account is looked at before the bot is paused.
+    The positions come from the pass's one read of the account. A gap found holds for the rest of the pass (`now`):
+    hundreds of bots ask, one looks. No gap is looked at again by the next bot that asks: a long pass reads the account
+    again every half minute, so a gap starting halfway through it is seen from then on."""
+    if bot.broker not in SHARED_ACCOUNT_BROKERS:
+        return False
+    with _gap_lock:
+        if bot.broker not in _gaps and not mismatch:
+            return False
+        if _gap_found.get(bot.broker) == now:
+            return True
+        gap = _look_at_account(session, bot.broker, broker, now)
+        if gap:
+            _gap_found[bot.broker] = now
+        return gap
+
+
+def _look_at_account(session: Session, name: str, broker: Broker, now: datetime) -> bool:
+    try:
+        found = _missing(session, name, broker)
+    except BrokerError:
+        if name in _gaps:
+            return True  # can't tell: still waiting (an error from every bot would email for each)
+        raise
+    if found is None:
+        return False  # no account to compare with (the simulator)
+    missing, held = found
+    gap = len(missing) >= GAP_MIN_SYMBOLS and len(missing) >= GAP_SHARE * held
+    label = next((b["label"] for b in catalog() if b["name"] == name), name)
+    seen = _gaps.get(name)
+    if gap and (seen is None or now - seen["told"] >= GAP_REMIND):
+        shown = ", ".join(missing[:20]) + (f" and {len(missing) - 20} more" if len(missing) > 20 else "")
+        still = f" (since {seen['since']:%Y-%m-%d %H:%M} UTC)" if seen else ""
+        log_event(session, None, "account-gap",
+                  f"{label} shows none of {len(missing)} of the {held} symbols its bots hold{still}. So many at once "
+                  "looks like a problem at the broker, not trades by hand: its bots don't trade until it shows them "
+                  "again (every pass looks), and none is paused for it. Missing: "
+                  f"{shown}. If you closed these positions yourself, pause the bots on it.", "error", now)
+        _gaps[name] = {"since": seen["since"] if seen else now, "told": now}
+    elif not gap and seen is not None:
+        del _gaps[name]
+        log_event(session, None, "account-back",
+                  f"{label} shows its bots' positions again, after {_lasted(now - seen['since'])}. Its bots trade again; "
+                  "one whose holdings still don't match the account is paused as usual.", "warning", now)
+    return gap
+
+
+def _missing(session: Session, name: str, broker: Broker) -> tuple[list[str], int] | None:
+    """On the real account `name`: the symbols its bots hold by their records that it shows none of, and how many
+    symbols they hold in all. A symbol with a market or limit order working is left out (in flux, as in others_hold).
+    None: the broker has no account to compare with."""
+    on_it = Bot.broker == name
+    working = set(session.scalars(select(func.coalesce(Order.symbol, Bot.symbol)).join(Bot, Bot.id == Order.bot_id).where(
+        on_it, Order.order_type.in_(WORKING_ORDER_TYPES), Order.status.in_(OPEN_ORDER_STATUSES))))
+    held: dict[str, float] = {}
+    rows = [*session.execute(select(Holding.symbol, Holding.shares).join(Bot, Bot.id == Holding.bot_id).where(on_it)),
+            *session.execute(select(Bot.symbol, Bot.shares).where(  # single-symbol bots: their one position
+                on_it, Bot.strategy.not_in(HOLDINGS_STRATEGIES), Bot.shares > 0))]
+    for symbol, shares in rows:
+        held[symbol] = held.get(symbol, 0.0) + shares
+    symbols = sorted(s for s, n in held.items() if not same_qty(n, 0) and s not in working)
+    missing = []
+    for s in symbols:
+        qty = broker.position_qty(s, cached=True)  # the pass's one read of the account
+        if qty is None:
+            return None
+        if same_qty(qty, 0):
+            missing.append(s)
+    return missing, len(symbols)
+
+
+def _lasted(d: timedelta) -> str:
+    minutes = max(1, round(d.total_seconds() / 60))
+    return f"{minutes} min" if minutes < 60 else f"{minutes // 60} h {minutes % 60} min"
 
 
 # ---------------------------------------------------------------------------

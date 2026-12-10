@@ -271,7 +271,7 @@
               <li><b>Finish pending orders:</b> any order still waiting at the broker gets looked up and booked. That includes a stop order the broker has just filled.</li>
               <li><b>Protect</b> (Alpaca): is a stop-loss order resting at the broker for the open position? If not, place one.</li>
               <li><b>Market closed?</b> Stop here. Nothing trades outside 9:30–16:00 ET, on weekends, or on holidays. The one exception: a dip buyer on Alpaca set to <b>trade 23/5</b> also checks pre-market (04:00), after-hours (to 20:00) and overnight (20:00–04:00, Sunday to Friday evening), with limit orders.</li>
-              <li><b>Reconcile</b> (real brokers only): does the account really hold the shares the bot thinks it holds? If not → <span class="tag warn">paused</span>.</li>
+              <li><b>Reconcile</b> (real brokers only): does the account really hold the shares the bot thinks it holds? If not → <span class="tag warn">paused</span>. One exception: if the account suddenly shows none of most of what all its bots hold (at least 3 symbols and at least half of them), that's a problem at the broker, not a trade by hand. Then every bot on that account waits without trading instead of pausing, one email says so, and they carry on by themselves once the account shows the shares again.</li>
               <li><b>Every 5 min: watch.</b> Get a fresh price, update today's equity point, check the drawdown breaker, check stop-loss / take-profit (see step 5).</li>
               <li><b>Decision due?</b> If yes → step 3.</li>
             </ol>
@@ -602,7 +602,7 @@
           <div class="term"><dt>Watch</dt><dd>The 5-minute check: new price, equity point, breaker, take-profit, and the stop-loss when the broker isn't holding it.</dd></div>
           <div class="term"><dt>Lock</dt><dd>Makes sure only one thing works on a bot at a time. A click during a decision gets “bot is busy”.</dd></div>
           <div class="term"><dt>Write-ahead order</dt><dd>Saving an order before sending it, so a crash can't lose or duplicate it.</dd></div>
-          <div class="term"><dt>Reconcile</dt><dd>Comparing the real account's shares with the bot's records. A mismatch pauses the bot.</dd></div>
+          <div class="term"><dt>Reconcile</dt><dd>Comparing the real account's shares with the bot's records. A mismatch pauses the bot; most of the account's positions missing at once makes its bots wait instead (the broker's problem).</dd></div>
           <div class="term"><dt>Kill switch (Halt all)</dt><dd>One menu option (More ▾ → Halt all bots) that pauses every bot.</dd></div>
           <div class="term"><dt>Equity snapshot</dt><dd>One chart point per bot per trading day, updated during the day. The chart draws its gain: the equity less the money put in by then.</dd></div>
           <div class="term"><dt>Audit log (events)</dt><dd>Diary of everything: created, paused, settings changed, orders, errors.</dd></div>
