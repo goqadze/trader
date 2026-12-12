@@ -405,11 +405,15 @@ browser). trading-service filters it (broker tab, Bot: dip buyer, momentum rotat
 and the search box above the table, `q`: every word typed, in any order and case, in the bot's name, its tested setup's
 code or watchlist, or a symbol it trades, watches or holds, so "N0901" finds every bot started from that setup; "#7" is
 bot 7 only; like the Bot and Sectors filters it narrows the table and its count, not the cards), sorts it (ID, Rating, Score, All, Return,
-vs B&H, Position, Win rate; none = newest first) and sends only that page's bots in full, with what the page shows of all of them: the
+vs B&H, 1W, 1M, Position, Win rate; none = newest first) and sends only that page's bots in full, with what the page shows of all of them: the
 bots per broker, the broker's totals for the cards, the Bot and Sectors choices, the active bots for Halt all and every bot's
 kind for the activity feed. vs B&H is Return minus B&H in points: the bots that beat holding what they trade by the
-most come first, those without a buy & hold yet last. Win rate is the share of a bot's closed trades that made money, the same number
-as on its page, with how many trades it rests on; bots showing the same percent are sorted by the most trades first, whichever way the column is sorted, and those with none closed yet come last. Hovering a bot's name shows its strategy. Return, vs B&H and Position need every bot's equity: all their holdings are read at once, so a
+most come first, those without a buy & hold yet last. 1W and 1M are a bot's return over the last week and month: from the
+close of the last trading day on or before a week (a month) ago to now, a bot younger than that since its start, with buy &
+hold's over the same days beneath and the gain in dollars on hover. They are measured on the bot's return line, like the bot
+page's drawdowns (`performance.py`), so money added or taken out on the way is neither a gain nor a loss; the table reads
+every bot's last month of equity points at once to sort by them. Win rate is the share of a bot's closed trades that made money, the same number
+as on its page, with how many trades it rests on; bots showing the same percent are sorted by the most trades first, whichever way the column is sorted, and those with none closed yet come last. Hovering a bot's name shows its strategy. Return, vs B&H, 1W, 1M and Position need every bot's equity: all their holdings are read at once, so a
 page costs a fraction of `GET /bots` (every bot with its watchlist, ~2.5 MB for 200 bots), which other pages still use.
 
 Free cash (`GET /accounts`): under the totals, each Alpaca account (paper, live; only those with keys) shows the money

@@ -36,7 +36,7 @@ from .brokers.alpaca import extended_hours
 from .market import hours_at, is_open, next_decision_time, ny_date, session_bounds
 from .models import (DIP, HOLDINGS_STRATEGIES, OPEN_ORDER_STATUSES, ROTATION, WORKING_ORDER_TYPES, Bot, Decision, DipPreset, DipStudy, DipTest,
                      Event, Holding, MoneyMove, Notification, Order, Signal, WatchItem)
-from .schemas import (AccountOut, ArchivedBot, ArchivedOut, BotBrief, BotCreate, BotKind, BotLedgerOut, BotOut, BotSetupSave, BotSort, BotTableOut, BotTotals, BotUpdate, CapitalAdd, CapitalWithdraw, DecisionOut, DipBotCreate, DipBotUpdate, DipPresetIn,
+from .schemas import (AccountOut, ArchivedBot, ArchivedOut, BotBrief, BotCreate, BotKind, BotLedgerOut, BotOut, BotSetupSave, BotSort, BotTableOut, BotTotals, BotUpdate, CapitalAdd, CapitalWithdraw, ChangeOut, DecisionOut, DipBotCreate, DipBotUpdate, DipPresetIn,
                       DipPresetOut, DipStudyIn, DipStudyOut, DipStudySummaryOut, DipTestDetailOut, DipTestIn, DipTestOut, DipTestPageOut, DrawdownsOut,
                       EmailAlertsIn, EmailAlertsOut, EventOut, HoldingOut, LedgerOut, MoneyIn, NotificationOut, RiskReportOut, NotifyCategoryOut, OrderOut,
                       PRESET_CONFIGS, RatingIn, RotationBotCreate, RotationPresetIn, SectorsIn, SignalOut, SnapshotOut, StatusOut, StudyStrategy,
@@ -443,6 +443,7 @@ class _Row:
     equity: float
     keys: dict[str, float | None]  # BotSort -> its value (None: no tested setup, buy & hold or closed trade, sorted last either way)
     text: str  # what the search box looks in (_search_text)
+    changes: dict[str, ChangeOut]  # its 1W and 1M (performance.Recent)
 
 
 def _kind(bot: Bot) -> str:
@@ -480,8 +481,9 @@ def bot_table(broker: str = "all", include_archived: bool = False, sector: list[
     column (none: newest first; ties keep that order, but equal win rates put the most trades first; no tested setup, buy & hold or closed trade: last either way), from `offset`. With it, what
     the page shows of all of them: bots per broker, the broker's totals, kind and sector choices, the active bots for
     Halt all, and every bot's kind for the activity feed.
-    Return and Position need every bot's equity: all their holdings and watchlists are read at once, and only the
-    page's bots are built in full (_bot_out: watchlists, orders, setups ...)."""
+    Return, 1W, 1M and Position need every bot's equity: all their holdings and watchlists are read at once (and the
+    last month's equity points for 1W and 1M), and only the page's bots are built in full (_bot_out: watchlists,
+    orders, setups ...)."""
     q = select(Bot).order_by(Bot.created_at.desc(), Bot.id.desc())
     if not include_archived:
         q = q.where(Bot.status != "archived")
@@ -493,16 +495,20 @@ def bot_table(broker: str = "all", include_archived: bool = False, sector: list[
     for bot_id, symbol in session.execute(select(WatchItem.bot_id, WatchItem.symbol)):
         watched.setdefault(bot_id, []).append(symbol)
     yahoo, closed = badges.yahoo_sectors(session), _closed_trades(session)
+    recent = performance.Recent(session, ny_date(utcnow()))
 
     def row(bot: Bot) -> _Row:
         price, mine = _price(bot), held.get(bot.id, [])
         equity = bot_equity(session, bot, price, mine)
         ret, bh = return_pct(bot, equity), benchmark_value(bot, price)
+        changes = recent.of(bot, equity, bh)
         return _Row(bot, badges.of_bot(bot, watched.get(bot.id, []), yahoo)[0], equity, {
             "id": bot.id, "rating": bot.rating, "score": (bot.setup or {}).get("score"), "all": _setup_all(bot),
             "ret": ret, "pos": _unrealized(bot, mine, price), "win": _win_shown(_win_rate(closed.get(bot.id))),
             # How far its return is ahead of buy & hold, in points (the Return column's two numbers, as shown)
-            "beat": round(ret - return_pct(bot, bh), 2) if bh else None}, _search_text(bot, watched.get(bot.id, []), mine))
+            "beat": round(ret - return_pct(bot, bh), 2) if bh else None,
+            "week": changes["week"].pct, "month": changes["month"].pct},
+            _search_text(bot, watched.get(bot.id, []), mine), changes)
 
     rows = [row(b) for b in bots]
     brokers = Counter(r.bot.broker for r in rows)
@@ -535,7 +541,8 @@ def bot_table(broker: str = "all", include_archived: bool = False, sector: list[
     live = {b["name"] for b in catalog() if b["live"]}
     page, live_setups = rows[offset:offset + limit], _live_setups(session)
     return BotTableOut(
-        items=[_bot_out(session, r.bot, yahoo, live_setups, closed) for r in page], total=len(rows), offset=offset, broker=shown,
+        items=[_bot_out(session, r.bot, yahoo, live_setups, closed).model_copy(update=r.changes) for r in page],
+        total=len(rows), offset=offset, broker=shown,
         brokers=dict(brokers.most_common()), sectors=dict(sorted(sectors.items(), key=lambda kv: (-kv[1], kv[0]))),
         kinds=dict(kinds.most_common()), totals=totals, active=sum(b.status == "active" for b in bots),
         active_live=sum(b.status == "active" and b.broker in live for b in bots),

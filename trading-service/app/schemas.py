@@ -780,6 +780,17 @@ class BotSetup(BaseModel):
 DipPresetOut.model_rebuild()  # its setup is a BotSetup, which comes after it in this file
 
 
+class ChangeOut(BaseModel):
+    """How a bot did over a recent window, from a day's close to now (performance.change): its return line's change, so
+    money added or taken out on the way isn't a gain or a loss."""
+
+    pct: float  # its return over the window, in %
+    gain: float  # its gain over the window, in dollars (the bot page's gain chart, from that day to now)
+    buy_hold_pct: float | None  # buy & hold's return over the same days (None: no buy & hold price)
+    since: date  # the close it is measured from: the last trading day on or before a week (a month) ago
+    from_start: bool  # measured from its start (`since` = the day it started): the bot is younger than the window
+
+
 class BotOut(StrategyParams):
     model_config = ConfigDict(from_attributes=True)
 
@@ -826,6 +837,9 @@ class BotOut(StrategyParams):
     win_rate_pct: float | None  # the % of those that made money (None = none closed yet)
     pending_order: bool  # a market order is still working at the broker
     stop_at_broker: bool  # the stop-loss rests at the broker as a real order (Alpaca), not only in this service
+    # How it did over the last week and month (the bot table's 1W and 1M; None elsewhere: performance.Recent)
+    week: ChangeOut | None = None
+    month: ChangeOut | None = None
     # --- rotation bots only (None / empty on the others) ---
     universe: list[str] | None = None
     top_n: int | None = None
@@ -858,7 +872,7 @@ class BotOut(StrategyParams):
     watchlist: list[WatchItemOut] = []
 
 
-BotSort = Literal["id", "rating", "score", "all", "ret", "beat", "pos", "win"]  # the bot table's sortable columns (main.bot_table)
+BotSort = Literal["id", "rating", "score", "all", "ret", "beat", "week", "month", "pos", "win"]  # the bot table's sortable columns (main.bot_table)
 BotKind = Literal["dip", "rotation", "symbol"]  # the bot table's Bot filter: a dip buyer, a momentum rotation, one symbol
 
 

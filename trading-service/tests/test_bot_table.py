@@ -9,7 +9,9 @@ from conftest import make_bot
 from fastapi.testclient import TestClient
 
 from app import main
-from app.models import DIP, ROTATION, Event, Holding, Order, WatchItem
+from app.db import utcnow
+from app.market import ny_date
+from app.models import DIP, ROTATION, Bot, EquitySnapshot, Event, Holding, Order, WatchItem
 
 PERIODS = {"practice": ["2025-04-09", "2026-01-08"], "exam": ["2026-01-09", "2026-10-09"],
            "stress": ["2024-07-09", "2025-04-08"]}
@@ -93,6 +95,31 @@ def test_sorted_by_how_far_the_return_beats_buy_and_hold(client, bots, session):
     page = table(client, sort="beat", order="desc")["items"]
     assert [round(x["return_pct"] - x["buy_hold_return_pct"], 2) for x in page[:-1]] == [15.0, 0, 0, 0, -1.0, -5.0, -18.0]
     assert page[-1]["buy_hold_return_pct"] is None
+
+
+def test_sorted_by_the_last_week_and_month(client, bots, session):
+    """1W and 1M: how each bot did since the close a week (a month) ago, a bot younger than that since its start. b
+    started 40 days ago and was worth $10,500 ten days ago, $10,200 now: down 2.86% in the week, up 2% in the month (from
+    its start: it has no point from before then). The others started today: their week and month are their return."""
+    a, b, c, d, e, g = (bots[k] for k in "abcdeg")
+    today = ny_date(utcnow())
+    bot = session.get(Bot, b)
+    bot.created_at = utcnow() - timedelta(days=40)
+    ten = today - timedelta(days=10)
+    session.add(EquitySnapshot(bot_id=b, day=ten, equity=10_500.0, cash=9_000.0, shares=10, price=150.0, benchmark=11_000.0,
+                               updated_at=datetime(ten.year, ten.month, ten.day, 20, tzinfo=timezone.utc)))
+    session.commit()
+
+    assert ids(client, sort="week", order="desc") == [g, e, a, d, b, c]  # ties keep the newest-first order
+    assert ids(client, sort="week", order="asc") == [c, b, d, g, e, a]
+    assert ids(client, sort="month", order="desc") == [b, g, e, a, d, c]
+
+    page = {x["id"]: x for x in table(client, sort="week")["items"]}
+    assert page[b]["week"] == dict(pct=-2.86, gain=-300.0, buy_hold_pct=9.09, since=ten.isoformat(), from_start=False)
+    assert page[b]["month"] == dict(pct=2.0, gain=200.0, buy_hold_pct=20.0, since=ny_date(bot.created_at).isoformat(),
+                                    from_start=True)
+    assert page[c]["week"] == page[c]["month"] == dict(pct=-5.0, gain=-500.0, buy_hold_pct=0.0, since=today.isoformat(),
+                                                        from_start=True)
 
 
 def sells(session, bot_id: int, *pnls: float | None, side: str = "SELL") -> None:

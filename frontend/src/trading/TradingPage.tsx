@@ -91,6 +91,39 @@ function strategyText(b: Bot): string {
   return `${strategyName(b.strategy)} · conf ≥ ${b.min_confidence} · every ${b.rebalance_days}d at ${checkTimes(b.decide_at, slotTimes())} · stop ${+(b.stop_pct * 100).toFixed(1)}% / tgt ${+(b.target_pct * 100).toFixed(1)}%`;
 }
 
+// What a bot's buy & hold is, for the Return, 1W and 1M hover texts
+const heldText = (b: Bot) =>
+  isRotation(b) ? `Its ${b.universe?.length} symbols held equally` : isDip(b) ? `Its starting ${b.universe?.length} symbols held equally` : "Buy & hold";
+
+const closeDay = (day: string) => new Date(`${day}T12:00:00`).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+
+// 1W and 1M: its return from the close a week (a month) ago to now, a younger bot's since its start, with buy & hold's
+// over the same days beneath. On the bot's return line (trading-service performance.change), so money added or taken
+// out on the way is neither a gain nor a loss
+function changeColumn(key: "week" | "month", title: string, span: string): ColumnsType<Bot>[number] {
+  return {
+    title: <Tooltip title={`Its return over the last ${span}: from that day's close to now (a younger bot: since it started). Money added or taken out isn't a gain or a loss`}>{title}</Tooltip>,
+    key,
+    width: 92,
+    align: "right",
+    sorter: true,
+    sortDirections: ["descend", "ascend"],
+    render: (_, b) => {
+      const c = b[key];
+      if (!c) return "—";
+      const since = c.from_start ? `Since it started on ${closeDay(c.since)}` : `Since the close of ${closeDay(c.since)}`;
+      return (
+        <Tooltip title={`${since}: ${c.gain > 0 ? "+" : ""}${usd(c.gain)}. ${heldText(b)}: ${pct(c.buy_hold_pct)}`}>
+          <Space direction="vertical" size={0} align="end">
+            <span style={{ color: pnlColor(c.pct) }}>{pct(c.pct)}</span>
+            <span style={{ color: "#8b98b5", fontSize: 12, whiteSpace: "nowrap" }}>B&amp;H {pct(c.buy_hold_pct)}</span>
+          </Space>
+        </Tooltip>
+      );
+    },
+  };
+}
+
 // The table is sorted, filtered and cut into pages by trading-service (GET /bots/table): `sorter: true` marks a column
 // it sorts by, under the same key (schemas.BotSort)
 const columns: ColumnsType<Bot> = [
@@ -154,7 +187,7 @@ const columns: ColumnsType<Bot> = [
     sorter: true,
     sortDirections: ["descend", "ascend"],
     render: (_, b) => (
-      <Tooltip title={`${isRotation(b) ? `Its ${b.universe?.length} symbols held equally` : isDip(b) ? `Its starting ${b.universe?.length} symbols held equally` : "Buy & hold"} since the bot started: ${pct(b.buy_hold_return_pct)}`}>
+      <Tooltip title={`${heldText(b)} since the bot started: ${pct(b.buy_hold_return_pct)}`}>
         <span style={{ color: pnlColor(b.return_pct) }}>{pct(b.return_pct)}</span>
         <span style={{ color: "#8b98b5", fontSize: 12 }}> / B&amp;H {pct(b.buy_hold_return_pct)}</span>
       </Tooltip>
@@ -174,6 +207,8 @@ const columns: ColumnsType<Bot> = [
       return <span style={{ color: pnlColor(v) }}>{pct(v)}</span>;
     },
   },
+  changeColumn("week", "1W", "week"),
+  changeColumn("month", "1M", "month"),
   {
     title: "Position",
     key: "pos",
@@ -236,8 +271,6 @@ const columns: ColumnsType<Bot> = [
       </Space>
     ),
   },
-  { title: "Last decision", key: "last", render: (_, b) => (b.last_decision_at ? nyTime(b.last_decision_at) : b.last_decision_date ?? "—") },
-  { title: "Next decision", dataIndex: "next_decision_at", render: (v: string | null) => (v ? nyTime(v) : "—") },
 ];
 
 const LEVEL_COLOR: Record<string, string> = { info: "default", warning: "orange", error: "red" };
@@ -266,7 +299,7 @@ function rememberBroker(broker: string) {
   }
 }
 
-// The bot table's sort (ID, Rating, Score, All, Return, vs B&H, Position or Win rate, by a click on the column) and page size, remembered
+// The bot table's sort (ID, Rating, Score, All, Return, vs B&H, 1W, 1M, Position or Win rate, by a click on the column) and page size, remembered
 // in this browser too
 const SORT_KEY = "trading.botSort";
 const PAGE_SIZE_KEY = "trading.botPageSize";

@@ -1,6 +1,7 @@
-"""A bot's gain chart and worst drawdowns: money added and taken out moves its equity, but isn't a gain or a loss."""
+"""A bot's gain chart, worst drawdowns and the bot table's 1W and 1M: money added and taken out moves its equity, but
+isn't a gain or a loss."""
 
-from datetime import date
+from datetime import date, datetime, timezone
 
 import pytest
 from conftest import at, make_bot
@@ -134,3 +135,50 @@ def test_no_points_no_drawdowns(client, session):
     bot = _bot(session, benchmark_price=None)
     assert client.get(f"/bots/{bot.id}/drawdowns").json() == dict(worst=[], now_pct=0.0, buy_hold_max_pct=None)
     assert client.get("/bots/999999/drawdowns").status_code == 404
+
+
+def _close(session, bot, day: date, equity, benchmark):
+    """A day's equity point of any month, last updated at 16:00 New York."""
+    session.add(EquitySnapshot(bot_id=bot.id, day=day, equity=equity, cash=equity, shares=0, price=benchmark,
+                               benchmark=benchmark, updated_at=datetime(day.year, day.month, day.day, 20, tzinfo=timezone.utc)))
+
+
+def test_the_week_and_month_are_its_return_since_that_close_without_the_money_moved(session):
+    """Wednesday June 11 2025. The week runs from the close of June 4, the month from the last close on or before May
+    11 (a Sunday): Friday May 9. $100 added on the way neither counts as a gain nor makes the week's gain look smaller:
+    in dollars the bot went from $120 to $248.60 (+107%)."""
+    bot = _bot(session, created_at=datetime(2025, 5, 1, 14, tzinfo=timezone.utc))
+    for day, equity, bench in ((date(2025, 5, 2), 100.0, 100.0), (date(2025, 5, 9), 110.0, 105.0),
+                               (date(2025, 5, 20), 115.0, 107.0), (date(2025, 6, 4), 120.0, 110.0),
+                               (date(2025, 6, 6), 126.0, 115.5),  # +5%, buy & hold too
+                               (date(2025, 6, 9), 226.0, 215.5)):  # the $100 alone: no gain that day
+        _close(session, bot, day, equity, bench)
+    session.add(MoneyMove(broker=bot.broker, bot_id=bot.id, kind="add", amount=100.0,
+                          at=datetime(2025, 6, 6, 21, tzinfo=timezone.utc)))  # after Friday's close: in Monday's point
+    session.commit()
+
+    # Now: +10% since Monday, buy & hold +2%
+    got = performance.Recent(session, date(2025, 6, 11)).of(bot, 248.6, 219.81)
+    week, month = got["week"], got["month"]
+    assert (week.since, week.from_start, week.pct, week.gain, week.buy_hold_pct) == (date(2025, 6, 4), False, 15.5, 28.6, 7.1)
+    assert (month.since, month.from_start, month.pct, month.gain, month.buy_hold_pct) == (date(2025, 5, 9), False, 26.0, 38.6, 12.2)
+
+
+def test_a_bot_younger_than_the_window_is_measured_from_its_start(session):
+    bot = _bot(session, created_at=at(14, 0, 9))  # Monday June 9, $100
+    _close(session, bot, date(2025, 6, 9), 102.0, 101.0)
+    _close(session, bot, date(2025, 6, 10), 104.0, 102.0)
+    session.commit()
+    for c in performance.Recent(session, date(2025, 6, 11)).of(bot, 105.0, 103.0).values():
+        assert (c.since, c.from_start, c.pct, c.gain, c.buy_hold_pct) == (date(2025, 6, 9), True, 5.0, 5.0, 3.0)
+    # No buy & hold value now (no price yet), or no buy & hold price at all: no buy & hold number
+    assert performance.Recent(session, date(2025, 6, 11)).of(bot, 105.0, None)["week"].buy_hold_pct is None
+    bot.benchmark_price = None
+    assert performance.Recent(session, date(2025, 6, 11)).of(bot, 105.0, None)["week"].buy_hold_pct is None
+
+
+def test_a_month_before_is_the_same_day_or_the_shorter_months_last():
+    assert performance.month_before(date(2025, 3, 31)) == date(2025, 2, 28)
+    assert performance.month_before(date(2024, 3, 31)) == date(2024, 2, 29)
+    assert performance.month_before(date(2026, 1, 15)) == date(2025, 12, 15)
+    assert performance.month_before(date(2026, 12, 12)) == date(2026, 11, 12)

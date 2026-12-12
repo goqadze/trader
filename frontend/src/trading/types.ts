@@ -152,6 +152,9 @@ export interface Bot extends Omit<StrategyParams, "strategy"> {
   win_rate_pct: number | null; // the % of those that made money (null = none closed yet)
   pending_order: boolean; // a market order is still working at the broker
   stop_at_broker: boolean; // the stop-loss rests at the broker as a real order (Alpaca), so it works while this app is off
+  // How it did over the last week and month (the bot table's 1W and 1M; absent elsewhere)
+  week?: BotChange | null;
+  month?: BotChange | null;
   // Rotation bots only (null / empty on the others). Their benchmark_price / last_price are what the universe held in
   // equal parts since the start is worth, beginning at allocated_cash.
   universe: string[] | null;
@@ -283,7 +286,17 @@ export interface Drawdowns {
 }
 
 /** The bot table's sortable columns (trading-service schemas.BotSort). */
-export type BotSort = "id" | "rating" | "score" | "all" | "ret" | "beat" | "pos" | "win";
+export type BotSort = "id" | "rating" | "score" | "all" | "ret" | "beat" | "week" | "month" | "pos" | "win";
+
+/** How a bot did over a recent window, from a day's close to now (trading-service schemas.ChangeOut): its return line's
+ * change, so money added or taken out on the way isn't a gain or a loss. */
+export interface BotChange {
+  pct: number;
+  gain: number; // in dollars
+  buy_hold_pct: number | null; // buy & hold over the same days (null: no buy & hold price)
+  since: string; // the close it is measured from (YYYY-MM-DD): the last trading day on or before a week (a month) ago
+  from_start: boolean; // measured from its start (`since` = the day it started): the bot is younger than the window
+}
 // The Bot column's filter (schemas.BotKind): a dip buyer, a momentum rotation, a single-symbol bot
 export type BotKind = "dip" | "rotation" | "symbol";
 
