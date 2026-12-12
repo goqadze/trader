@@ -113,14 +113,22 @@ def _chain(rets: list[float | None]) -> float | None:
     return (math.prod(1 + r / 100 for r in rets) - 1) * 100 if rets and None not in rets else None
 
 
-def all_return(periods: dict[str, list[str]], results: dict) -> float | None:
+def all_return(periods: dict[str, list[str]], results: dict, key: str = "total_return_pct") -> float | None:
     """A tested setup's All (the grid's column): its full windows back to back, from a study's periods (window -> [first
     day, last day]) and the test's results. None where the grid has no All column (two windows or fewer, or windows that
-    overlap, so they can't be chained) or a window has no return."""
+    overlap, so they can't be chained) or a window has no return. key="buy_hold_return_pct": buy & hold's All, holding
+    the watchlist over the same windows."""
     full = sorted((p for p in periods if p not in PARTIAL), key=lambda p: str(periods[p][0]))
     if len(full) <= 2 or any(str(periods[a][1]) >= str(periods[b][0]) for a, b in zip(full, full[1:])):
         return None
-    return _chain([_num(results.get(p), "total_return_pct") for p in full])
+    return _chain([_num(results.get(p), key) for p in full])
+
+
+def alls(setup: dict) -> dict[str, float | None]:
+    """A tested setup's All and buy & hold's, from the windows a bot or a saved setup keeps (main._setup_snapshot), so
+    those made before they were shown have them too."""
+    return {"all": all_return(setup["periods"], setup["results"]),
+            "all_buy_hold": all_return(setup["periods"], setup["results"], "buy_hold_return_pct")}
 
 
 def _row(t: DipTest, periods: list[str], rules: tuple[Rule, ...], yahoo: dict[str, str]) -> Row:

@@ -194,7 +194,7 @@ def _bot_out(session: Session, bot: Bot, yahoo: dict[str, str] | None = None,
         "sectors": sector_badges,
         "sectors_auto": sectors_auto,
         "sectors_from_symbols": from_symbols,
-        "setup": {**bot.setup, "all": _setup_all(bot)} if bot.setup else None,
+        "setup": {**bot.setup, **studies.alls(bot.setup)} if bot.setup else None,
         "setup_live": [i for i in (_live_setups(session) if live_setups is None else live_setups).get(
             (bot.setup["test_id"], bot.setup["code"]), []) if i != bot.id] if bot.setup else [],
         "equity": equity,
@@ -1293,13 +1293,14 @@ def _presets(session: Session, strategy: str) -> list[DipPreset]:
 
 def _listed(session: Session, strategy: str) -> list[DipPresetOut]:
     """A strategy's saved setups as the dashboard lists them (the pickers, the Saved tests tab): each with its symbols'
-    sector badges, by the bots' rule, and a tested one with its All worked out from the windows it keeps, like a bot's."""
+    sector badges, by the bots' rule, and a tested one with its All and buy & hold's worked out from the windows it
+    keeps, like a bot's."""
     yahoo = badges.yahoo_sectors(session)
     out = []
     for p in _presets(session, strategy):
         o = DipPresetOut.model_validate(p)
         if o.setup:
-            o = o.model_copy(update={"setup": o.setup.model_copy(update={"all": studies.all_return(p.setup["periods"], p.setup["results"])})})
+            o = o.model_copy(update={"setup": o.setup.model_copy(update=studies.alls(p.setup))})
         out.append(o.model_copy(update={"sectors": badges.badges(p.config.get("symbols", []), yahoo)}))
     return out
 

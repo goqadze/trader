@@ -767,6 +767,7 @@ class BotSetup(BaseModel):
     watchlist: str = ""
     score: float | None = None  # the weaker of its practice and exam returns
     all: float | None = None  # its full windows back to back, the grid's All (studies.all_return; worked out when read)
+    all_buy_hold: float | None = None  # buy & hold's All: holding the watchlist over the same windows back to back
     pick: int | None = None  # the study's pick number (1 = its best pick)
     note: str = ""
     extra: str | None = None  # a filter tested on top of the rules, which the bot doesn't have

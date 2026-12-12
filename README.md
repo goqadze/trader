@@ -198,7 +198,8 @@ batch, watchlist, sector badges, Score, Ret/DD, All and each window's return aga
 the copy kept when it was saved (a window's dates are its own batch's: hover a return), plus the rules they differ in.
 It sorts and filters by any column, searches by name, code or symbol, opens a test's charts while its batch still exists,
 and loads a setup into the backtest form, starts a bot from it (`setup_preset_id`) or deletes it. `GET /dip/presets`
-(and `/rotation/presets`) give each saved setup its symbols' `sectors` and a tested one its `setup.all`, as for a bot.
+(and `/rotation/presets`) give each saved setup its symbols' `sectors` and a tested one its `setup.all` and
+`setup.all_buy_hold`, as for a bot.
 In the Test results tab (dip and rotation), a tested setup's rocket button opens the new-bot form filled in with its
 rules, watchlist and capital, named after it: pick the broker, check it, create. The bot keeps a copy of that test
 (`setup_test_id` in `POST /bots/dip` and `/bots/rotation`; `setup` on the bot): its name, study, rules and results per
@@ -207,7 +208,9 @@ page) opens them in a popup, with the rules the bot now trades differently from 
 form's "Don't link", or loading a saved setup without a test into it, starts the bot without the copy. The popup and the bot table's
 Score and All columns show the setup's score and All (its windows back to back, as in the grid's All column; worked
 out from the windows the bot keeps, so `setup.all` is null where the grid has no All column); both columns sort, with
-bots not started from a test last. A red LIVE on the tag of a bot that isn't live means real money trades the same setup:
+bots not started from a test last. Beside All the popup shows buy & hold's (`setup.all_buy_hold`: holding the watchlist over
+the same windows back to back, from each window's buy & hold return), so a setup that grew 71% while its watchlist grew 260%
+reads as such. A red LIVE on the tag of a bot that isn't live means real money trades the same setup:
 `setup_live` lists those live bots (archived ones left out), and the popup links to them.
 
 Every dip into the buy zone, recovery, stop-loss and news veto is saved as a **signal** (`GET /bots/{id}/signals`,

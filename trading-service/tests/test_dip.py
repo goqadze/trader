@@ -1878,8 +1878,9 @@ def test_saved_setups_are_listed_with_their_sector_badges_and_a_tested_ones_all(
     c, _, _ = api
     periods = {**STUDY["periods"], "stress": ["2024-10-09", "2025-07-08"], "bear": ["2022-01-03", "2022-09-30"]}
     study = c.put("/dip/studies", json={**STUDY, "periods": periods}).json()
-    results = {"practice": {"total_return_pct": 10.0}, "exam": {"total_return_pct": 10.0}, "stress": {"total_return_pct": -10.0},
-               "bear": {"total_return_pct": -50.0}}  # a window only some tests have: not part of All
+    results = {"practice": {"total_return_pct": 10.0, "buy_hold_return_pct": 20.0}, "exam": {"total_return_pct": 10.0, "buy_hold_return_pct": 20.0},
+               "stress": {"total_return_pct": -10.0, "buy_hold_return_pct": 0.0},
+               "bear": {"total_return_pct": -50.0, "buy_hold_return_pct": -30.0}}  # a window only some tests have: not part of All
     c.post(f"/dip/studies/{study['id']}/tests", json=[one_setup("T3", 10.0, results=results)])
     test = c.get(f"/dip/studies/{study['id']}/tests").json()["items"][0]
     assert c.post("/dip/presets", json={"name": "Tested", "config": SETUP, "test_id": test["id"]}).status_code == 200
@@ -1888,6 +1889,7 @@ def test_saved_setups_are_listed_with_their_sector_badges_and_a_tested_ones_all(
     listed = {p["name"]: p for p in c.get("/dip/presets").json()}
     tested, form = listed["Tested"], listed["Form"]
     assert tested["setup"]["all"] == pytest.approx(8.9)  # 0.9 x 1.1 x 1.1 - 1
+    assert tested["setup"]["all_buy_hold"] == pytest.approx(44.0)  # 1.0 x 1.2 x 1.2 - 1
     assert (tested["setup"]["study"], tested["setup"]["periods"]) == ("Sweep 1", periods)
     assert tested["sectors"] == ["Tech", "Financials"] and form["sectors"] == ["Energy", "Tech"]
     assert form["setup"] is None
@@ -2013,13 +2015,19 @@ def test_a_setups_all_is_its_windows_back_to_back_where_the_grid_has_that_column
     assert studies.all_return({**periods, "stress": ["2024-07-09", "2025-04-09"]}, results) is None  # overlaps the practice
     assert studies.all_return(periods, {**results, "stress": {"error": "no prices"}}) is None
     assert studies.all_return(periods, {p: r for p, r in results.items() if p != "exam"}) is None
+    # Buy & hold's All: the same windows, its returns
+    held = {p: {**r, "buy_hold_return_pct": b} for (p, r), b in zip(results.items(), (50, -10, 20, -40))}
+    assert studies.all_return(periods, held, "buy_hold_return_pct") == pytest.approx(62.0)  # 1.5 × 0.9 × 1.2
+    assert studies.alls({"periods": periods, "results": held}) == {"all": pytest.approx(18.8), "all_buy_hold": pytest.approx(62.0)}
+    assert studies.alls({"periods": periods, "results": results}) == {"all": pytest.approx(18.8), "all_buy_hold": None}
 
 
 def test_a_bots_setup_has_its_all_and_the_live_bots_started_from_it(api, monkeypatch):
     c, _, _ = api
     monkeypatch.setattr(main, "catalog", lambda: [{**b, "available": True} for b in real_catalog()])
     study = c.put("/dip/studies", json={**STUDY, "periods": {**STUDY["periods"], "stress": ["2024-07-09", "2025-04-08"]}}).json()
-    results = {"practice": {"total_return_pct": 10}, "exam": {"total_return_pct": 20}, "stress": {"total_return_pct": -10}}
+    results = {"practice": {"total_return_pct": 10, "buy_hold_return_pct": 50}, "exam": {"total_return_pct": 20, "buy_hold_return_pct": -10},
+               "stress": {"total_return_pct": -10, "buy_hold_return_pct": 20}}
     c.post(f"/dip/studies/{study['id']}/tests", json=[one_setup("T1", 10.0, results=results), one_setup("T2", 3.2)])
     tests = {t["code"]: t["id"] for t in c.get(f"/dip/studies/{study['id']}/tests").json()["items"]}
 
@@ -2038,6 +2046,9 @@ def test_a_bots_setup_has_its_all_and_the_live_bots_started_from_it(api, monkeyp
                         other: (None, []),  # its windows have no stress check: no All
                         plain: (None, []), live1: (pytest.approx(18.8), [live2]), live2: (pytest.approx(18.8), [live1])}
     assert c.get(f"/bots/{paper}").json()["setup_live"] == [live1, live2]  # a bot's own page too
+    # Buy & hold's All beside it: holding the watchlist over the same windows, 1.5 × 0.9 × 1.2
+    assert c.get(f"/bots/{paper}").json()["setup"]["all_buy_hold"] == pytest.approx(62.0)
+    assert c.get(f"/bots/{other}").json()["setup"]["all_buy_hold"] is None
 
     assert c.post(f"/bots/{live2}/archive").status_code == 200  # an archived live bot no longer counts
     assert c.get(f"/bots/{paper}").json()["setup_live"] == [live1]

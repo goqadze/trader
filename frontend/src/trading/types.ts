@@ -89,6 +89,7 @@ export interface BotSetup {
   watchlist: string;
   score: number | null; // the weaker of its practice and exam returns
   all: number | null; // its full windows back to back, the grid's All (null where the grid has no All column)
+  all_buy_hold?: number | null; // buy & hold's All: holding the watchlist over the same windows back to back
   pick: number | null; // the study's pick number (1 = its best)
   note: string;
   extra: string | null; // a filter tested on top of the rules, which the bot doesn't have

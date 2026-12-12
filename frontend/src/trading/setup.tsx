@@ -127,6 +127,11 @@ function SetupDetails({ bot, setup, close }: { bot: Bot; setup: BotSetup; close:
         {setup.all != null && (
           <Descriptions.Item label="All">
             <Tooltip title={allTip(setup)}><span style={{ color: color(setup.all) }}>{signed(setup.all, 0)}</span></Tooltip>
+            {setup.all_buy_hold != null && (
+              <Tooltip title="Holding its watchlist in equal parts over the same windows back to back">
+                <span style={{ color: MUTED, whiteSpace: "nowrap" }}>&nbsp;/ B&amp;H <span style={{ color: color(setup.all_buy_hold) }}>{signed(setup.all_buy_hold, 0)}</span></span>
+              </Tooltip>
+            )}
           </Descriptions.Item>
         )}
         <Descriptions.Item label={setup.switched ? "Bot switched to it" : "Bot started from it"}>{day(setup.started_at)}</Descriptions.Item>
