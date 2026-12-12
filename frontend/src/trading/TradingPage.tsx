@@ -245,13 +245,21 @@ const columns: ColumnsType<Bot> = [
     render: (_, b) => <SetupPct v={b.setup?.score} />,
   },
   {
-    title: <Tooltip title="Its tested setup's All: every test window back to back (the bear market left out), what it grew to">All</Tooltip>,
+    // Beneath it buy & hold's All, holding the watchlist over the same windows (the setup popup has both too)
+    title: <Tooltip title="Its tested setup's All: every test window back to back (the bear market left out), what it grew to; beneath it, buy & hold's over the same windows">All</Tooltip>,
     key: "all",
-    width: 76,
+    width: 92,
     align: "right",
     sorter: true,
     sortDirections: ["descend", "ascend"],
-    render: (_, b) => <SetupPct v={b.setup?.all} digits={0} />,
+    render: (_, b) => (
+      <Space direction="vertical" size={0} align="end">
+        <SetupPct v={b.setup?.all} digits={0} />
+        {b.setup?.all_buy_hold != null && (
+          <span style={{ color: "#8b98b5", fontSize: 12, whiteSpace: "nowrap" }}>B&amp;H {pct(b.setup.all_buy_hold, 0)}</span>
+        )}
+      </Space>
+    ),
   },
   {
     // The bot page's Win rate, with how many trades it rests on: 100% of one sale says little. trading-service sorts by
