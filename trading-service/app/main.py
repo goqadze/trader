@@ -670,7 +670,8 @@ def create_rotation_bot(body: RotationBotCreate, session: Session = Depends(get_
     if missing := [s for s in body.universe if s not in prices]:
         raise HTTPException(422, f"no prices for {', '.join(missing)} (unknown symbols?)")
 
-    params = body.model_dump(exclude={"name", "broker", "allocated_cash", "confirm_live", "setup_test_id", "setup_preset_id"})
+    params = body.model_dump(exclude={"name", "broker", "allocated_cash", "confirm_live", "setup_test_id", "setup_preset_id",
+                                      "setup_bot_id"})
     bot = Bot(name=body.name or f"Momentum top {body.top_n} of {len(body.universe)}", symbol="ROTATION",
               broker=body.broker, status="active", strategy=ROTATION, allocated_cash=body.allocated_cash,
               cash=body.allocated_cash, peak_equity=body.allocated_cash, benchmark_prices=prices,
@@ -757,7 +758,22 @@ def _new_bot_setup(session: Session, body: DipBotCreate | RotationBotCreate, str
         return _setup_snapshot(session, body.setup_test_id, strategy)
     if body.setup_preset_id:
         return _preset_setup(session, body.setup_preset_id, strategy)[1]
+    if body.setup_bot_id:
+        return _bot_setup(session, body.setup_bot_id, strategy)
     return None
+
+
+def _bot_setup(session: Session, bot_id: int, strategy: str) -> dict:
+    """Another bot's tested setup as a new bot's copy, starting now: "Start live bot" in a paper bot's setup popup. From
+    the bot's copy, so it works after the study is replaced, and the live bot counts as one on the same test
+    (BotOut.setup_live)."""
+    other = session.get(Bot, bot_id)
+    if other is None or not other.setup:
+        raise HTTPException(422, f"bot {bot_id} has no tested setup to start from")
+    if other.setup.get("strategy") != strategy:
+        raise HTTPException(422, f"bot {bot_id}'s tested setup is a {STRATEGY_WORDS.get(other.setup.get('strategy'), 'other')} setup, "
+                                 f"not a {STRATEGY_WORDS[strategy]} one")
+    return {**_saved_copy(other.setup), "started_at": utcnow().isoformat()}
 
 
 def _setup_text(setup: dict | None) -> str:
@@ -777,7 +793,7 @@ def create_dip_bot(body: DipBotCreate, session: Session = Depends(get_session)):
     prices = _prices_or_422(body.symbols)  # also the benchmark: the starting watchlist held in equal parts
     now = utcnow()
     params = body.model_dump(exclude={"name", "broker", "allocated_cash", "symbols", "confirm_live", "setup_test_id",
-                                      "setup_preset_id", "confirm_extended_hours"})
+                                      "setup_preset_id", "setup_bot_id", "confirm_extended_hours"})
     bot = Bot(name=body.name or f"Dip buyer on {len(body.symbols)} symbol{'s' if len(body.symbols) > 1 else ''}",
               symbol="DIP", broker=body.broker, status="active", strategy=DIP, allocated_cash=body.allocated_cash,
               cash=body.allocated_cash, peak_equity=body.allocated_cash, universe=body.symbols, benchmark_prices=prices,

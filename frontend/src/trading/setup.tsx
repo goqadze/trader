@@ -3,6 +3,7 @@
 // test into the bot when it is made (main._setup_snapshot), so this stays when the study is replaced. A red LIVE on the
 // button of a bot that isn't live: real money trades the same setup (BotOut.setup_live). Save keeps the setup with its
 // results as a saved setup (POST /bots/{id}/setup/save), to start a bot from it later or switch a running dip bot to it.
+// A paper bot's popup also has Start live bot (StartLive.tsx): the same setup on the real-money account.
 
 import { CheckCircleOutlined, ExperimentOutlined, SaveOutlined } from "@ant-design/icons";
 import { App as AntApp, Alert, Button, Descriptions, Input, type InputRef, Modal, Space, Table, Tag, Tooltip, Typography } from "antd";
@@ -13,6 +14,7 @@ import { PERIOD_LABEL } from "../studies/kit";
 import type { SavedSetup } from "../studies/types";
 import { tradingApi } from "./api";
 import { isDip, isRotation } from "./format";
+import { StartLiveButton } from "./StartLive";
 import type { Bot, BotSetup, SetupNumbers } from "./types";
 
 const MUTED = "#8b98b5";
@@ -220,7 +222,8 @@ function SetupFooter({ bot, setup, close }: { bot: Bot; setup: BotSetup; close: 
           <CheckCircleOutlined style={{ color: GREEN }} /> Saved as “{same.name}”
         </Typography.Text>
       )}
-      <Space>
+      <Space wrap style={{ justifyContent: "flex-end" }}>
+        {!bot.live && <StartLiveButton bot={bot} setup={setup} onStarted={close} />}
         <Tooltip title={`Keep this setup and its results under a name: start a new bot from it later${rotation ? "" : ", or switch a running dip bot to it (Edit on the bot's page)"}`}>
           <Button icon={<SaveOutlined />} onClick={() => setName(same?.name ?? setup.name)} disabled={saved === null}>Save</Button>
         </Tooltip>

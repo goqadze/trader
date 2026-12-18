@@ -205,7 +205,10 @@ rules, watchlist and capital, named after it: pick the broker, check it, create.
 (`setup_test_id` in `POST /bots/dip` and `/bots/rotation`; `setup` on the bot): its name, study, rules and results per
 window, so it stays when the study is replaced. A **Tested setup** tag (the test's code in the bot table, on the bot's
 page) opens them in a popup, with the rules the bot now trades differently from the test ("Stop: 8% → 10%"). The
-form's "Don't link", or loading a saved setup without a test into it, starts the bot without the copy. The popup and the bot table's
+form's "Don't link", or loading a saved setup without a test into it, starts the bot without the copy. A paper bot's popup
+also has **Start live bot**: the same form, filled in with the tested setup and Alpaca LIVE picked (the real-money box
+still to tick), and the new bot copies the paper bot's tested setup (`setup_bot_id`), so it works after the study is
+replaced and the paper bot's tag then shows LIVE. The popup and the bot table's
 Score and All columns show the setup's score and All (its windows back to back, as in the grid's All column; worked
 out from the windows the bot keeps, so `setup.all` is null where the grid has no All column); both columns sort, with
 bots not started from a test last. Beside All the popup shows buy & hold's, and the table's All column beneath it

@@ -58,9 +58,9 @@ class BotCreate(StrategyParams):
 
 
 def one_setup(body):
-    """A new bot keeps one tested setup: from Test results or from a saved setup, not both."""
-    if body.setup_test_id and body.setup_preset_id:
-        raise ValueError("start from a tested setup or a saved setup, not both")
+    """A new bot keeps one tested setup: from Test results, from a saved setup or from another bot's, only one of them."""
+    if sum(1 for x in (body.setup_test_id, body.setup_preset_id, body.setup_bot_id) if x) > 1:
+        raise ValueError("start from one tested setup: a test, a saved setup or another bot's, not several")
     return body
 
 
@@ -173,6 +173,7 @@ class DipBotCreate(DipRules):
     max_drawdown_pct: float = Field(0.2, ge=0, le=1)
     setup_test_id: int | None = Field(None, ge=1)  # started from this Test results test: the bot keeps a copy of it
     setup_preset_id: int | None = Field(None, ge=1)  # or from a saved setup that keeps one (DipPreset.setup)
+    setup_bot_id: int | None = Field(None, ge=1)  # or another bot's copy (a paper bot's setup started live, say)
     # Also trade outside regular hours, 23 hours a day (Alpaca only, dip.trades_extended). Not a tested rule: the
     # backtest has no such hours, so it stays out of DipRules and saved setups
     extended_hours: bool = False
@@ -674,6 +675,7 @@ class RotationBotCreate(BaseModel):
     max_drawdown_pct: float = Field(0.2, ge=0, le=1)
     setup_test_id: int | None = Field(None, ge=1)  # started from this Test results test: the bot keeps a copy of it
     setup_preset_id: int | None = Field(None, ge=1)  # or from a saved setup that keeps one (DipPreset.setup)
+    setup_bot_id: int | None = Field(None, ge=1)  # or another bot's copy (a paper bot's setup started live, say)
 
     @model_validator(mode="after")
     def _one_setup(self):

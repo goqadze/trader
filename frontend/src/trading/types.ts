@@ -53,6 +53,7 @@ export interface RotationBotCreate {
   max_drawdown_pct: number;
   setup_test_id?: number; // started from this Test results test: the bot keeps a copy of it
   setup_preset_id?: number; // or from a saved setup that keeps one (SavedSetup.setup)
+  setup_bot_id?: number; // or another bot's copy (a paper bot's setup started live)
 }
 
 /** A rotation bot changes only these: its universe and rules are fixed for its life. */

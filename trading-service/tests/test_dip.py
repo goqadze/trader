@@ -1847,7 +1847,7 @@ def test_a_bots_tested_setup_is_saved_with_its_results_and_starts_a_new_bot_from
     assert c.post("/bots/999/setup/save", json={"name": "x"}).status_code == 404
     assert c.post(f"/bots/{bot['id']}/setup/save", json={"name": " "}).status_code == 422
     r = c.post("/bots/dip", json={**BODY, "setup_preset_id": saved["id"], "setup_test_id": test["id"]})
-    assert r.status_code == 422 and "not both" in r.text
+    assert r.status_code == 422 and "not several" in r.text
     form = c.post("/dip/presets", json={"name": "From a form", "config": SETUP}).json()
     assert form["setup"] is None
     r = c.post("/bots/dip", json={**BODY, "setup_preset_id": form["id"]})
@@ -2137,3 +2137,29 @@ def test_dip_and_rotation_bots_share_symbols_on_a_real_account_and_single_symbol
     assert r.status_code == 409 and "already trades E" in r.text  # a single-symbol bot's: not shared
     r = c.post("/bots/rotation", json={"universe": ["A", "E"], "top_n": 1, "allocated_cash": 10_000, "broker": "alpaca-paper"})
     assert r.status_code == 409 and "already trades E" in r.text
+
+
+def test_a_live_bot_starts_from_a_paper_bots_tested_setup(api, monkeypatch):
+    """A paper bot's setup popup: "Start live bot" makes a live bot that keeps the same tested setup, even after the
+    study that had the test is replaced, so the paper bot shows it as traded with real money."""
+    c, _, _ = api
+    monkeypatch.setattr(main, "catalog", lambda: [{**b, "available": True} for b in real_catalog()])
+    _, paper = _tested_bot(c)
+    c.put("/dip/studies", json={**STUDY, "description": "again"})  # the test itself is gone: the bot's copy is used
+
+    r = c.post("/bots/dip", json={**BODY, "broker": "alpaca-live", "confirm_live": True, "setup_bot_id": paper["id"]})
+    assert r.status_code == 201, r.text
+    live = r.json()
+    assert (live["setup"]["test_id"], live["setup"]["code"], live["setup"]["name"]) == (
+        paper["setup"]["test_id"], "T3", paper["setup"]["name"])
+    assert live["setup"]["results"] == paper["setup"]["results"] and live["setup"]["switched"] is False
+    assert live["setup"]["started_at"] >= paper["setup"]["started_at"]
+    assert c.get(f"/bots/{paper['id']}").json()["setup_live"] == [live["id"]]
+    assert "Started from the tested setup T3" in c.get(f"/bots/{live['id']}/events").text
+
+    plain = c.post("/bots/dip", json=BODY).json()
+    r = c.post("/bots/dip", json={**BODY, "setup_bot_id": plain["id"]})
+    assert r.status_code == 422 and "has no tested setup" in r.text
+    r = c.post("/bots/rotation", json={"universe": ["A", "B", "C"], "top_n": 2, "setup_bot_id": paper["id"]})
+    assert r.status_code == 422 and "is a dip buyer setup, not a momentum rotation one" in r.text
+    assert c.post("/bots/dip", json={**BODY, "setup_bot_id": paper["id"], "setup_preset_id": 1}).status_code == 422
