@@ -13,7 +13,7 @@ import { Link } from "react-router-dom";
 import { PERIOD_LABEL } from "../studies/kit";
 import type { SavedSetup } from "../studies/types";
 import { tradingApi } from "./api";
-import { isDip, isRotation } from "./format";
+import { isDip, isRotation, usd } from "./format";
 import { StartLiveButton } from "./StartLive";
 import type { Bot, BotSetup, SetupNumbers } from "./types";
 
@@ -82,7 +82,20 @@ const ONLY_WHEN: Record<string, (c: Record<string, unknown>) => boolean> = {
 const same = (a: unknown, b: unknown) =>
   typeof a === "number" && typeof b === "number" ? Math.abs(a - b) < 1e-9 : JSON.stringify(a) === JSON.stringify(b);
 
-/** What the bot does differently from the test: "Stop: 12% → 10%", symbols added or removed, another capital. */
+/** The capital tested and the bot's, "$400 → $369", or null when they are the same. The bot's is what you have put in by
+ *  now: its start plus money added, less money taken out (the net of its Money history). `matters` is false when the
+ *  test and the bot both buy fractions of a share: a slot is then the same part of any capital. With whole shares a
+ *  small slot can't buy a pricey stock, so another capital trades differently. */
+export function capitalDifference(bot: Bot, setup: BotSetup): { text: string; matters: boolean } | null {
+  const tested = setup.config.initial_cash as number | null | undefined;
+  const now = bot.capital - (bot.withdrawn_cash ?? 0);
+  if (!tested || Math.abs(tested - now) < 0.005) return null;
+  const money = (v: number) => usd(v, Math.abs(v - Math.round(v)) < 0.005 ? 0 : 2);
+  return { text: `${money(tested)} → ${money(now)}`, matters: !(setup.config.fractional && bot.fractional) };
+}
+
+/** What the bot does differently from the test: "Stop: 12% → 10%", symbols added or removed, another capital where it
+ *  changes what the bot can buy. */
 export function setupDifferences(bot: Bot, setup: BotSetup): string[] {
   const c = setup.config;
   const b = bot as unknown as Record<string, unknown>;
@@ -100,8 +113,8 @@ export function setupDifferences(bot: Bot, setup: BotSetup): string[] {
   const removed = testedSymbols.filter((s) => !start.includes(s));
   if (added.length) out.push(`Symbols added: ${added.join(" ")}`);
   if (removed.length) out.push(`Symbols left out: ${removed.join(" ")}`);
-  const cash = c.initial_cash as number | null | undefined;
-  if (cash && !same(cash, bot.allocated_cash)) out.push(`Capital: $${cash.toLocaleString()} → $${bot.allocated_cash.toLocaleString()}`);
+  const capital = capitalDifference(bot, setup);
+  if (capital?.matters) out.push(`Capital: ${capital.text}`);
   return out;
 }
 
@@ -112,6 +125,8 @@ interface Row extends SetupNumbers {
 
 function SetupDetails({ bot, setup, close }: { bot: Bot; setup: BotSetup; close: () => void }) {
   const diffs = setupDifferences(bot, setup);
+  const capital = capitalDifference(bot, setup);
+  const capitalNote = capital && !capital.matters; // another capital that changes next to nothing: said, not warned about
   const live = bot.setup_live ?? [];
   const rows: Row[] = Object.keys({ ...setup.periods, ...setup.results }).map((k) => ({ key: k, dates: setup.periods[k], ...setup.results[k] }));
   const symbols = (setup.config.symbols as string[] | undefined) ?? [];
@@ -170,9 +185,15 @@ function SetupDetails({ bot, setup, close }: { bot: Bot; setup: BotSetup; close:
         style={{ marginTop: 12 }}
         type={diffs.length ? "warning" : "success"}
         showIcon
-        message={diffs.length ? "The bot's rules differ from the tested setup, so these results fit it less" : "The bot has the tested rules, watchlist and capital"}
-        description={diffs.length ? <ul style={{ margin: 0, paddingLeft: 18 }}>{diffs.map((d) => <li key={d}>{d}</li>)}</ul> : undefined}
+        message={diffs.length ? "The bot differs from the tested setup, so these results fit it less"
+          : capitalNote ? "The bot has the tested rules and watchlist" : "The bot has the tested rules, watchlist and capital"}
+        description={diffs.length > 0 && <ul style={{ margin: 0, paddingLeft: 18 }}>{diffs.map((d) => <li key={d}>{d}</li>)}</ul>}
       />
+      {capitalNote && (
+        <Typography.Paragraph style={{ color: MUTED, fontSize: 12, marginTop: 12, marginBottom: 0 }}>
+          Capital: {capital.text}. The bot buys fractions of a share, so its returns in % barely depend on the amount.
+        </Typography.Paragraph>
+      )}
       {setup.note && <Typography.Paragraph style={{ color: MUTED, fontSize: 12, marginTop: 12, marginBottom: 0 }}>{setup.note}</Typography.Paragraph>}
       <Typography.Paragraph style={{ color: MUTED, fontSize: 12, marginTop: 8, marginBottom: 0 }}>
         A past test, not a forecast: the bot trades today's prices.

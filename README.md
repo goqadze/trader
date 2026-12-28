@@ -204,7 +204,9 @@ In the Test results tab (dip and rotation), a tested setup's rocket button opens
 rules, watchlist and capital, named after it: pick the broker, check it, create. The bot keeps a copy of that test
 (`setup_test_id` in `POST /bots/dip` and `/bots/rotation`; `setup` on the bot): its name, study, rules and results per
 window, so it stays when the study is replaced. A **Tested setup** tag (the test's code in the bot table, on the bot's
-page) opens them in a popup, with the rules the bot now trades differently from the test ("Stop: 8% → 10%"). The
+page) opens them in a popup, with the rules the bot now trades differently from the test ("Stop: 8% → 10%"). Another
+capital than the tested one (what you have put in by now, money added and taken out counted) is a warning only with whole
+shares, where a small slot can't buy a pricey stock; with fractional shares it is a plain note. The
 form's "Don't link", or loading a saved setup without a test into it, starts the bot without the copy. A paper bot's popup
 also has **Start live bot**: the same form, filled in with the tested setup and Alpaca LIVE picked (the real-money box
 still to tick), and the new bot copies the paper bot's tested setup (`setup_bot_id`), so it works after the study is
