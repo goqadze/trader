@@ -62,6 +62,7 @@ FEES_PAGE = 100  # fee lines per request (fees.py: two a trading day at most)
 ORDERS_MAX_PAGES = 4  # older ones are looked up one by one, as before
 
 # Alpaca order states that mean "still working" vs "finished"
+RESTING_TYPES = ("stop", "stop_limit", "trailing_stop")  # rest untouched until the price gets there (order_working)
 _TERMINAL = {"filled", "canceled", "expired", "rejected", "done_for_day", "stopped", "suspended"}
 
 
@@ -655,6 +656,13 @@ class AlpacaBroker(Broker):
         if r.status_code != 200:
             raise BrokerError(f"Alpaca position {r.status_code}: {r.text[:200]}")
         return float(r.json()["qty"])
+
+    def order_working(self, symbol: str) -> bool:
+        """Asked fresh (never from a pass's read: an order sent this second counts), only when the shares look off."""
+        r = self._get(self._api, "/v2/orders", status="open", symbols=symbol, limit=500)
+        if r.status_code != 200:
+            raise BrokerError(f"Alpaca open orders {r.status_code}: {r.text[:200]}")
+        return any(o.get("type") not in RESTING_TYPES or float(o.get("filled_qty") or 0) > 0 for o in r.json() or [])
 
     def _positions(self) -> dict[str, float]:
         """The account's shares of every symbol it holds, in one request (one it doesn't hold isn't there)."""

@@ -227,6 +227,26 @@ def test_position_qty_404_means_flat():
     assert _broker(lambda req: httpx.Response(200, json={"qty": "12"})).position_qty("AAPL") == 12
 
 
+def test_order_working_asks_the_open_orders_of_the_symbol_and_skips_a_resting_stop():
+    seen = []
+
+    def answer(orders):
+        def handler(req):
+            seen.append((req.url.path, dict(req.url.params)))
+            return httpx.Response(200, json=orders)
+        return handler
+
+    stop = {"type": "stop", "filled_qty": "0"}
+    assert _broker(answer([])).order_working("SMR") is False
+    assert seen == [("/v2/orders", {"status": "open", "symbols": "SMR", "limit": "500"})]
+    assert _broker(answer([stop])).order_working("SMR") is False  # a stop-loss resting at its price moves nothing
+    assert _broker(answer([stop, {"type": "market", "filled_qty": "32"}])).order_working("SMR") is True
+    assert _broker(answer([{"type": "limit", "filled_qty": "0"}])).order_working("SMR") is True
+    assert _broker(answer([{"type": "stop", "filled_qty": "1.5"}])).order_working("SMR") is True  # triggered, filling
+    with pytest.raises(BrokerError):
+        _broker(lambda req: httpx.Response(500, text="down")).order_working("SMR")
+
+
 def _snapshot(trade=None, bid=0.0, ask=0.0, quoted="2025-06-02T19:30:01Z"):
     """Alpaca's IEX snapshot: the latest trade (p, t) and the latest bid/ask (bp, ap; 0 = that side is empty)."""
     return {"symbol": "X", "latestTrade": {"p": trade[0], "t": trade[1]} if trade else None,

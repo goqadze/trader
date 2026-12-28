@@ -76,6 +76,13 @@ class Broker(ABC):
         difference asks again without it first."""
         return None
 
+    def order_working(self, symbol: str) -> bool:
+        """Is an order for `symbol` working on the real account right now, any bot's, one sent a moment ago and not
+        booked yet included (bots are checked side by side in a pass)? Its fills move the account's shares before the
+        bots' records follow. A stop-loss resting untouched doesn't count. Raises BrokerError when it can't tell. The
+        simulator gives each bot its own account: never."""
+        return False
+
     def price_delay(self, part: str) -> int:
         """Minutes quote() is behind on purpose in this part of the day outside regular hours (a free delayed feed);
         the bots allow that much more age."""

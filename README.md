@@ -523,7 +523,9 @@ Safety built in:
 - **Stock splits**: once a day each holding follows its splits (Alpaca's corporate actions, else Yahoo): shares x
   ratio, its buy / stop / target prices / ratio, so a 10-for-1 split never looks like a 90% fall to the stop-loss. A
   symbol isn't bought on its split day. If the split data misses one, a sale whose share count and price both moved by
-  the same ratio is held back and the bot pauses until the data has it.
+  the same ratio, opposite ways (more shares at a lower price, or fewer at a higher one), is held back and the bot
+  pauses until the data has it. Not while an order for that symbol works on the account: another bot's trade filling
+  as the bot looks (bots are checked side by side) moves the count too, so the sale goes ahead.
 - **Reconciliation** (real brokers): if the account's shares don't match the bots' records (e.g. you traded by
   hand), the bot pauses. Unless the whole account looks off: when it shows none of at least 3 symbols, and at least
   half of all the symbols its bots hold, at once (Alpaca's paper account once answered with only the night's two new

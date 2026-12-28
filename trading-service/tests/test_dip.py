@@ -1321,6 +1321,7 @@ def test_a_split_the_data_misses_is_not_sold_on_a_real_account(session):
     assert "A: $51.50 and 96 shares in the account against 48 recorded: a split not in the data yet; not sold" in d.steps
     alert = session.scalars(select(Event).where(Event.kind == "reconcile")).one()
     assert alert.level == "error" and "a split the split data doesn't show yet" in alert.message
+    assert broker.working_asks == ["A"]  # no order working on the account: the difference is real
     check(session, bot, broker, now=T3 + timedelta(minutes=15), df=bars(day=3, A=[55] * 5 + [51.5, 51.5], B=[50] * 7),
           splits_fn=two_for_one("A"))  # the data has it now: the records follow, nothing is sold
     assert _held(session, bot) == 96 and len(broker.sent) == 1 and rotation.reconcile(session, bot, broker, T3)
@@ -1335,6 +1336,36 @@ def test_a_real_fall_or_a_share_bought_by_hand_still_sells(session):
     broker.now, broker.prices["A"] = T3, 51.5  # and a real 50% fall: the account's shares didn't double with it
     check(session, bot, broker, now=T3, df=bars(day=3, A=[110] * 5 + [51.5], B=[50] * 6))
     assert broker.sent[-1] == ("SELL", "A", 48) and broker.held_by["A"] == 1
+
+
+def test_more_shares_at_a_higher_price_is_no_split_and_the_target_sells(session):
+    """SMR, 2026-12-24: two bots hit their targets in the same pass, checked side by side. One's sale was part filled
+    and not booked yet when the other looked: the account held 1.25x its records at a price up from the buy. A split
+    gives more shares at a LOWER price; this one paused the bot and missed its target."""
+    bot = make_dip(session, broker="alpaca-paper")
+    broker = FakeBroker(now=T, prices=dict(QUOTES))
+    broker.held_by = {}
+    check(session, bot, broker)  # 48 A at $103, target $110
+    broker.held_by["A"], broker.now, broker.prices["A"] = 60, T3, 111.0  # 12 more in the account; up past the target
+    check(session, bot, broker, now=T3, df=bars(day=3, A=[110] * 5 + [111], B=[50] * 6))
+    assert broker.sent[-1] == ("SELL", "A", 48) and bot.status == "active"
+    assert not session.scalars(select(Event).where(Event.kind == "reconcile")).all()
+    assert broker.working_asks == []  # nothing split-like: the account's orders not even asked
+
+
+@pytest.mark.parametrize("working, sold", [({"A"}, True), ({"raise"}, False), (set(), False)])
+def test_a_split_like_difference_while_an_order_works_on_the_account_is_not_a_split(session, working, sold):
+    """Another bot's buy of A sent a moment ago and filling, not booked yet (bots are checked side by side), while
+    this one hits its stop: the account holds more at a lower price, like a split. With an order working there the
+    count says nothing: the stop-loss sells. Can't tell, or no order working: paused, as for a split."""
+    bot = make_dip(session, broker="alpaca-paper")
+    broker = FakeBroker(now=T, prices=dict(QUOTES))
+    broker.held_by = {}
+    check(session, bot, broker)  # 48 A at $103, stop $97.85
+    broker.held_by["A"], broker.now, broker.prices["A"], broker.working = 78, T3, 70.0, working  # +30 being bought
+    check(session, bot, broker, now=T3, df=bars(day=3, A=[103] * 5 + [70], B=[50] * 6))
+    assert broker.working_asks == ["A"]
+    assert (broker.sent[-1] == ("SELL", "A", 48)) is sold and (bot.status == "active") is sold
 
 
 def test_bots_sharing_a_symbol_all_get_a_split_before_any_compares_with_the_account(session):

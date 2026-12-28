@@ -824,6 +824,7 @@ def check(session: Session, bot: Bot, broker: Broker, now: datetime, kind: str, 
 
 
 SPLIT_MATCH = 0.35  # how close the account's share ratio and the price ratio must be to call it a split
+MIN_SPLIT = 1.2  # the smallest share ratio taken for a split (the smallest in practice: 5-for-4, 1.25x the shares)
 
 
 def _unrecorded_split(session: Session, bot: Bot, broker: Broker, h: Holding, price: float, now: datetime) -> str | None:
@@ -831,7 +832,9 @@ def _unrecorded_split(session: Session, bot: Bot, broker: Broker, h: Holding, pr
     holds a different number of shares than the bots' records, by about the same ratio as the price moved from the
     buy (10x the shares at a tenth of the price; a share bought by hand doesn't move the price). Not sold at levels
     from before the split: the bot pauses and says so; the split is applied once the data has it (asked again at the
-    next check). Returns the line for the check, or None (the exit goes ahead)."""
+    next check). Not a split: more shares at a higher price, or fewer at a lower one (a split moves them opposite ways);
+    and any difference while an order for the symbol works on the account (another bot's sale filling as we look).
+    Returns the line for the check, or None (the exit goes ahead)."""
     try:
         have = broker.position_qty(h.symbol)
     except BrokerError:
@@ -841,8 +844,14 @@ def _unrecorded_split(session: Session, bot: Bot, broker: Broker, h: Holding, pr
     if have is None or records <= 0 or not h.entry_price or have <= 0:
         return None  # the simulator (no account), or nothing to compare
     shares_ratio, price_ratio = have / records, h.entry_price / price
-    if abs(shares_ratio - 1) < 0.1 or abs(shares_ratio / price_ratio - 1) > SPLIT_MATCH:
+    split_like = shares_ratio >= MIN_SPLIT and price_ratio > 1 or shares_ratio <= 1 / MIN_SPLIT and price_ratio < 1
+    if not split_like or abs(shares_ratio / price_ratio - 1) > SPLIT_MATCH:
         return None
+    try:
+        if broker.order_working(h.symbol):  # asked only now: one request, and only when the shares look split
+            return None  # the account is moving under us: its count says nothing (the next check compares again)
+    except BrokerError:
+        pass  # can't tell: a pause costs less than selling at levels from before a split
     splits.forget(h.symbol)
     if bot.status == "active":
         bot.status = "paused"

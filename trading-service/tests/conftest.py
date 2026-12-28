@@ -98,6 +98,8 @@ class FakeBroker(Broker):
         self.limits: list[float | None] = []  # each order's limit price (None = a market order)
         self.extended_blocks: dict[str, str] = {}  # symbol -> why it isn't traded outside regular hours (extended_blocked)
         self.delay = 0  # minutes its quotes are late outside regular hours (price_delay)
+        self.working: set[str] = set()  # symbols with an order working on the account (order_working), any bot's
+        self.working_asks: list[str] = []
 
     def quote(self, symbol):
         return Quote(self.prices.get(symbol, self.price), self.quote_at or self.now or datetime.now(timezone.utc))
@@ -183,6 +185,12 @@ class FakeBroker(Broker):
 
     def funds(self):
         return self.account
+
+    def order_working(self, symbol):
+        self.working_asks.append(symbol)
+        if self.working == {"raise"}:
+            raise BrokerError("network down")
+        return symbol in self.working
 
     def position_qty(self, symbol, cached=False):
         self.position_asks.append((symbol, cached))
